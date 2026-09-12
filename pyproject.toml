@@ -29,7 +29,10 @@ classifiers = [
 dependencies = [
     "python-dotenv~=1.0",
     "sentry_sdk~=1.16",
-    "yt-dlp[default]>=2025.11",
+    # Stable PyPI yt-dlp 2026.06.09 HTTP-403s on every YouTube media fetch
+    # (all clients, all formats, incl. control videos). Master fixes it.
+    # Bump this commit when downloads start failing again.
+    "yt-dlp[default] @ git+https://github.com/yt-dlp/yt-dlp.git@bbc809a1161d3bfca51fa36f59dda35556ee85a0",
     "spotipy~=2.21",
     "mutagen~=1.45",
     "rich~=12.0",
@@ -58,3 +61,7 @@ dev = [
     "pytest>=8.3.5",
     "pytest-cov>=5.0.0",
 ]
+
+[tool.hatch.metadata]
+# Required for the direct git reference on yt-dlp above.
+allow-direct-references = true
