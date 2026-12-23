@@ -163,8 +163,28 @@ def load_manifest(output_dir):
     return manifest
 
 
+def downloaded_source_id(entry):
+    """Return the source a cached file was fetched from, as recorded then.
+
+    Sync downloads record ``youtube_video_id``. spotify-macro stores previews
+    and SoundCloud audio in the same cache under ``source_id``. Files that
+    ``reconcile_cache.py`` registered from disk, and downloads older than
+    source pinning, carry neither.
+    """
+    if not entry:
+        return None
+    return entry.get("youtube_video_id") or entry.get("source_id") or None
+
+
 def get_verified_cache_entry(manifest, spotify_id):
-    """Return a cache entry only when its persisted source is approved."""
+    """Return a cache entry only when its file provably came from its source.
+
+    The decision stored with the file, the current decision and the source
+    recorded at download time must all name the same approved source. The
+    download record is what ties the bytes on disk to the decision: without
+    it, an approved decision attached to a file that was already cached makes
+    that file look verified whatever it contains.
+    """
     entry = manifest.get("cache", {}).get(spotify_id)
     if not entry:
         return None
@@ -179,7 +199,9 @@ def get_verified_cache_entry(manifest, spotify_id):
     current_video_id = (current_decision.get("source") or {}).get("video_id")
     return (
         entry
-        if cached_video_id and cached_video_id == current_video_id
+        if cached_video_id
+        and cached_video_id == current_video_id
+        and downloaded_source_id(entry) == cached_video_id
         else None
     )
 
@@ -195,26 +217,65 @@ def audit_match_decisions(tracks, manifest, resolver):
         entry = manifest["cache"].get(spotify_id)
         if not entry:
             continue
-        cached_decision = entry.get("match")
-        cached_video_id = ((cached_decision or {}).get("source") or {}).get(
-            "video_id"
-        )
-        resolved_video_id = (decision.get("source") or {}).get("video_id")
-        if (
-            is_approved_decision(cached_decision)
-            and is_approved_decision(decision)
-            and cached_video_id
-            and cached_video_id == resolved_video_id
-        ):
-            entry["match"] = decision
-            entry["match_status"] = decision["status"]
-        else:
-            entry["match_status"] = (
-                decision["status"]
-                if decision["status"] in {"ambiguous", "rejected"}
-                else "stale"
-            )
+        _record_decision_for_cached_file(entry, decision)
     return counts
+
+
+def _record_decision_for_cached_file(entry, decision):
+    """Record a new decision beside a file that was not downloaded again.
+
+    The file keeps its approval only when the decision it already carried
+    pinned the same approved source. Otherwise the decision describes audio
+    that is not on disk, and the file is marked stale, ambiguous or rejected
+    instead of inheriting it.
+    """
+    cached_decision = entry.get("match")
+    cached_video_id = ((cached_decision or {}).get("source") or {}).get(
+        "video_id"
+    )
+    resolved_video_id = (decision.get("source") or {}).get("video_id")
+    if (
+        is_approved_decision(cached_decision)
+        and is_approved_decision(decision)
+        and cached_video_id
+        and cached_video_id == resolved_video_id
+    ):
+        entry["match"] = decision
+        entry["match_status"] = decision["status"]
+    else:
+        entry["match_status"] = (
+            decision["status"]
+            if decision["status"] in {"ambiguous", "rejected"}
+            else "stale"
+        )
+
+
+def record_download_outcome(manifest, spotify_id, track, outcome):
+    """Persist one batch result and return the filename written, if any.
+
+    When the batch produced no file, whatever is already cached for the
+    track was restored untouched. It must not take on the new decision: that
+    is how files of unrecorded origin became "verified".
+    """
+    decision = outcome["match"]
+    if decision:
+        manifest["matches"][spotify_id] = decision
+    filename = outcome["filename"]
+    if not filename:
+        entry = manifest["cache"].get(spotify_id)
+        if entry and decision:
+            _record_decision_for_cached_file(entry, decision)
+        return None
+    manifest["cache"][spotify_id] = {
+        "name": track["name"],
+        "artist": track["artist"],
+        "filename": filename,
+        "downloaded_at": datetime.now().isoformat(),
+        "youtube_video_id": decision["source"]["video_id"],
+        "match_status": decision["status"],
+        "match": decision,
+    }
+    return filename
 
 
 def apply_manual_decision(manifest, spotify_id, decision):
@@ -702,24 +763,9 @@ def run_sync(
         # Update manifest and copy to playlists for this batch
         for sid, outcome in downloaded.items():
             track = next(t for s, t in batch if s == sid)
-            decision = outcome["match"]
-            if decision:
-                manifest["matches"][sid] = decision
-            filename = outcome["filename"]
+            filename = record_download_outcome(manifest, sid, track, outcome)
             if not filename:
-                if sid in manifest["cache"] and decision:
-                    manifest["cache"][sid]["match"] = decision
-                    manifest["cache"][sid]["match_status"] = decision["status"]
                 continue
-            manifest["cache"][sid] = {
-                "name": track["name"],
-                "artist": track["artist"],
-                "filename": filename,
-                "downloaded_at": datetime.now().isoformat(),
-                "youtube_video_id": decision["source"]["video_id"],
-                "match_status": decision["status"],
-                "match": decision,
-            }
 
             # Copy to all playlists that need this song
             src = cache_dir / filename

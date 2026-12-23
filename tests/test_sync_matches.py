@@ -8,6 +8,7 @@ from spotify_dl.sync import (
     classify_sync_actions,
     get_verified_cache_entry,
     load_manifest,
+    record_download_outcome,
 )
 
 
@@ -50,6 +51,7 @@ def test_verified_or_manual_cache_entry_is_available():
     for status in ("verified", "manual"):
         entry = {
             "filename": "Artist - Track.mp3",
+            "youtube_video_id": "video-id",
             "match": decision(status),
         }
         manifest = {"cache": {"spotify-id": entry}, "matches": {}}
@@ -106,6 +108,7 @@ def test_verified_track_is_copied_only_when_playlist_file_is_missing(tmp_path):
         "cache": {
             "spotify-id": {
                 "filename": "verified.mp3",
+                "youtube_video_id": "video-id",
                 "match": decision("verified"),
             }
         },
@@ -154,7 +157,11 @@ def test_changed_manual_source_cannot_relabel_existing_audio():
 
 
 def test_same_source_manual_approval_keeps_existing_audio_available():
-    entry = {"filename": "track.mp3", "match": decision("verified")}
+    entry = {
+        "filename": "track.mp3",
+        "youtube_video_id": "video-id",
+        "match": decision("verified"),
+    }
     manifest = {
         "cache": {"spotify-id": entry},
         "matches": {"spotify-id": entry["match"]},
@@ -291,7 +298,11 @@ def test_audit_emits_decision_without_blessing_opaque_cache():
 def test_audit_keeps_cache_available_when_provenance_matches():
     old = decision("verified")
     current = decision("verified")
-    entry = {"filename": "verified.mp3", "match": old}
+    entry = {
+        "filename": "verified.mp3",
+        "youtube_video_id": "video-id",
+        "match": old,
+    }
     manifest = {
         "cache": {"spotify-id": entry},
         "matches": {"spotify-id": old},
@@ -309,4 +320,139 @@ def test_audit_keeps_cache_available_when_provenance_matches():
 
     assert entry["match"] == current
     assert entry["match_status"] == "verified"
+    assert get_verified_cache_entry(manifest, "spotify-id") is entry
+
+
+def test_cache_entry_needs_the_recorded_download_source():
+    """An approved decision cannot vouch for audio that was already on disk."""
+    verified = decision("verified")
+
+    def available(entry):
+        manifest = {"cache": {"spotify-id": entry}, "matches": {}}
+        return get_verified_cache_entry(manifest, "spotify-id") is not None
+
+    # Registered from disk by reconcile_cache.py, then handed a decision.
+    assert not available(
+        {"filename": "track.mp3", "reconciled": True, "match": verified}
+    )
+    # Downloaded before sources were recorded.
+    assert not available({"filename": "track.mp3", "match": verified})
+    # Downloaded from another video than the one now approved.
+    assert not available(
+        {
+            "filename": "track.mp3",
+            "youtube_video_id": "other-video",
+            "match": verified,
+        }
+    )
+    assert available(
+        {
+            "filename": "track.mp3",
+            "youtube_video_id": "video-id",
+            "match": verified,
+        }
+    )
+
+
+def test_cache_entry_from_another_provider_uses_its_own_source_record():
+    preview = decision("verified")
+    preview["source"]["video_id"] = "spotify-preview:spotify-id"
+    entry = {
+        "filename": "spotify-preview-spotify-id.mp3",
+        "source_id": "spotify-preview:spotify-id",
+        "match": preview,
+    }
+    manifest = {"cache": {"spotify-id": entry}, "matches": {}}
+
+    assert get_verified_cache_entry(manifest, "spotify-id") is entry
+
+
+TRACK = {"spotify_id": "spotify-id", "name": "Track", "artist": "Artist"}
+
+
+def test_failed_download_does_not_approve_the_file_already_in_the_cache():
+    """The 2026-08-19 sync approved 363 old files this way."""
+    verified = decision("verified")
+    entry = {"filename": "Artist - Track.mp3", "reconciled": True}
+    manifest = {"cache": {"spotify-id": entry}, "matches": {}}
+
+    filename = record_download_outcome(
+        manifest,
+        "spotify-id",
+        TRACK,
+        {"filename": None, "match": verified},
+    )
+
+    assert filename is None
+    assert manifest["matches"]["spotify-id"] == verified
+    assert "match" not in entry
+    assert entry["match_status"] == "stale"
+    assert get_verified_cache_entry(manifest, "spotify-id") is None
+
+
+def test_failed_download_keeps_a_file_that_already_came_from_that_source():
+    old = decision("verified")
+    current = decision("verified")
+    entry = {
+        "filename": "Artist - Track.mp3",
+        "youtube_video_id": "video-id",
+        "match": old,
+    }
+    manifest = {"cache": {"spotify-id": entry}, "matches": {"spotify-id": old}}
+
+    record_download_outcome(
+        manifest,
+        "spotify-id",
+        TRACK,
+        {"filename": None, "match": current},
+    )
+
+    assert entry["match"] is current
+    assert entry["match_status"] == "verified"
+    assert get_verified_cache_entry(manifest, "spotify-id") is entry
+
+
+def test_unapproved_outcome_revokes_the_cached_file_without_relabeling_it():
+    old = decision("verified")
+    entry = {
+        "filename": "Artist - Track.mp3",
+        "youtube_video_id": "video-id",
+        "match": old,
+    }
+    manifest = {"cache": {"spotify-id": entry}, "matches": {"spotify-id": old}}
+    rejected = decision("rejected")
+
+    record_download_outcome(
+        manifest,
+        "spotify-id",
+        TRACK,
+        {"filename": None, "match": rejected},
+    )
+
+    assert manifest["matches"]["spotify-id"] == rejected
+    assert entry["match"] is old
+    assert entry["match_status"] == "rejected"
+    assert get_verified_cache_entry(manifest, "spotify-id") is None
+
+
+def test_successful_download_records_the_source_it_came_from():
+    verified = decision("verified")
+    manifest = {
+        "cache": {"spotify-id": {"filename": "old.mp3", "reconciled": True}},
+        "matches": {},
+    }
+
+    filename = record_download_outcome(
+        manifest,
+        "spotify-id",
+        TRACK,
+        {"filename": "Artist - Track.mp3", "match": verified},
+    )
+
+    entry = manifest["cache"]["spotify-id"]
+    assert filename == "Artist - Track.mp3"
+    assert entry["filename"] == "Artist - Track.mp3"
+    assert entry["youtube_video_id"] == "video-id"
+    assert entry["match_status"] == "verified"
+    assert "reconciled" not in entry
     assert get_verified_cache_entry(manifest, "spotify-id") is entry
