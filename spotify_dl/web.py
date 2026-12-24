@@ -29,6 +29,7 @@ from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyClientCredentials
 
 from spotify_dl import bundle, dj, rekordbox, setfile
+from spotify_dl.constants import FETCH_DIR_PREFIX
 from spotify_dl.spotify import get_item_name
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -59,6 +60,9 @@ TRACK_DONE_RE = re.compile(
     r"|already exists, we do not overwrite"
     r"|Recovered .* via manual conversion"
 )
+# A converted file that turned out not to be the approved source: yt-dlp has
+# already printed its "[ExtractAudio] Destination:" line, so take it back.
+TRACK_DISCARD_RE = re.compile(r"^Discarded .+\.mp3, ")
 TRACK_FAIL_RE = re.compile(r"^Failed to download:?\s+(.+?)(?:,\s*(?:make sure|please ensure)\b.*)?$")
 NO_MATCH_RE = re.compile(r"No (?:valid )?search results.*?\bfor (.+?),")
 NO_VERIFIED_RE = re.compile(r"No verified source for (.+?) \([^)]+\), skipping")
@@ -74,6 +78,23 @@ class DownloadRequest(BaseModel):
     output: str = ""
 
 
+def _finished_mp3s(folder):
+    """Every mp3 under ``folder`` that a download has finished and put in place.
+
+    A download works in a ".fetch-*" directory inside the folder it saves to,
+    and a killed run can leave one behind. What is in there is not a track.
+    """
+    folder = Path(folder)
+    return (
+        found
+        for found in folder.rglob("*.mp3")
+        if not any(
+            part.startswith(FETCH_DIR_PREFIX)
+            for part in found.relative_to(folder).parts
+        )
+    )
+
+
 def _mp3_set(output):
     """Absolute paths of every mp3 currently under `output` (empty if not a
     dir). Used to diff before/after a download so auto-import sees only the
@@ -81,7 +102,7 @@ def _mp3_set(output):
     p = Path(output)
     if not p.is_dir():
         return set()
-    return {str(f) for f in p.rglob("*.mp3")}
+    return {str(f) for f in _finished_mp3s(p)}
 
 
 def run_job(job):
@@ -161,6 +182,8 @@ def parse_progress(log):
         elif m := TRACK_START_RE.match(line):
             current = m.group(1)
             pct = 0.0
+        elif TRACK_DISCARD_RE.match(line):
+            done = max(0, done - 1)
         elif TRACK_DONE_RE.search(line):
             done += 1
         elif m := TRACK_FAIL_RE.match(line):
@@ -461,7 +484,7 @@ def library(path: str = ""):
             for child in sorted(p.iterdir(), key=lambda c: c.name.lower()):
                 try:
                     if child.is_dir() and not child.name.startswith("."):
-                        tracks = sum(1 for _ in child.rglob("*.mp3"))
+                        tracks = sum(1 for _ in _finished_mp3s(child))
                         folders.append({"name": child.name, "path": str(child),
                                         "tracks": tracks, "url": sources.get(child.name)})
                     elif child.suffix.lower() == ".mp3":
@@ -763,7 +786,7 @@ def _count_not_imported(folder, tracks):
         if hit and now - hit[1] < _NOT_IMPORTED_TTL:
             _NOT_IMPORTED_CACHE.move_to_end(key)
             return hit[0]
-    files = [str(f) for f in folder.rglob("*.mp3")]
+    files = [str(f) for f in _finished_mp3s(folder)]
     new, _dupes = rekordbox.find_duplicates(files, tracks)
     accepted, _batch_dupes = rekordbox._dedup_within_batch(new)
     count = len(accepted)
@@ -862,7 +885,7 @@ def dj_import(req: DJImportRequest):
     p = Path(req.path).expanduser()
     if not p.is_dir():
         raise HTTPException(400, "no such folder")
-    files = sorted(str(f) for f in p.rglob("*.mp3"))
+    files = sorted(str(f) for f in _finished_mp3s(p))
     try:
         result = rekordbox.import_files(files)
         invalidate_not_imported_cache()
@@ -1285,7 +1308,7 @@ def auto_import(output, files=None):
         p = Path(output)
         if not p.is_dir():
             return
-        files = sorted(str(f) for f in p.rglob("*.mp3"))
+        files = sorted(str(f) for f in _finished_mp3s(p))
     if not files:
         return
     rekordbox.import_files(files)

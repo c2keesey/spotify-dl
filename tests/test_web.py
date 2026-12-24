@@ -190,6 +190,42 @@ def test_progress_names_rejected_source_as_unmatched():
     assert p["unmatched"] == ["Player Dave - Watch Your Thoughts"]
 
 
+def test_progress_takes_back_a_download_that_was_discarded():
+    """yt-dlp announces the conversion before the result has been checked."""
+
+    log = [
+        "Total songs: 2",
+        "Initiating download for Artist - Short.",
+        "[ExtractAudio] Destination: /music/.fetch-abc/0/Artist - Short.mp3",
+        "Discarded Artist - Short.mp3, it is 61.0 s long and its approved source is 200.0 s",
+        "Failed to download Short, make sure yt_dlp is up to date",
+        "Initiating download for Artist - Whole.",
+        "[ExtractAudio] Destination: /music/.fetch-def/0/Artist - Whole.mp3",
+        "Discarded Artist - Whole.mp3, it is 61.0 s long and its approved source is 200.0 s",
+        "[ExtractAudio] Destination: /music/.fetch-def/1/Artist - Whole.mp3",
+    ]
+
+    p = web.parse_progress(log)
+
+    assert p["total"] == 2 and p["done"] == 1 and p["failed"] == 1
+    assert p["failed_tracks"] == ["Short"]
+
+
+def test_folder_scans_skip_download_working_directories(tmp_path):
+    (tmp_path / "Playlist").mkdir()
+    finished = tmp_path / "Playlist" / "Artist - Track.mp3"
+    finished.write_text("x")
+    working = tmp_path / "Playlist" / ".fetch-killed" / "0"
+    working.mkdir(parents=True)
+    (working / "Artist - Track.mp3").write_text("left by a killed run")
+    top = tmp_path / ".fetch-running" / "1"
+    top.mkdir(parents=True)
+    (top / "Artist - Other.mp3").write_text("still being fetched")
+
+    assert web._mp3_set(str(tmp_path)) == {str(finished)}
+    assert sorted(web._finished_mp3s(tmp_path / "Playlist")) == [finished]
+
+
 def test_progress_dedupes_and_counts_unnamed():
     log = [
         "Total songs: 5",

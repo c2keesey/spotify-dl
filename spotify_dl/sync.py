@@ -390,8 +390,13 @@ def _file_identity(file_path):
 
 
 def _name_key(filename):
-    """Return one key for names a filesystem may store as a single file."""
-    return unicodedata.normalize("NFC", filename).casefold()
+    """Return one key for names a filesystem may store as a single file.
+
+    Case folding can undo normalisation, so normalise again afterwards.
+    """
+    return unicodedata.normalize(
+        "NFC", unicodedata.normalize("NFC", filename).casefold()
+    )
 
 
 def _download_batch(batch, cache_dir, config, multi_core, *, no_overwrites):

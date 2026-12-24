@@ -7,6 +7,7 @@ import shutil
 import multiprocessing
 import subprocess
 import tempfile
+import time
 
 import json
 import mutagen
@@ -17,7 +18,7 @@ from mutagen.id3 import APIC, ID3
 from mutagen.mp3 import MP3
 from spotify_dl.scaffold import log
 from spotify_dl.utils import sanitize
-from spotify_dl.constants import DOWNLOAD_LIST, MATCHES_FILENAME
+from spotify_dl.constants import DOWNLOAD_LIST, FETCH_DIR_PREFIX, MATCHES_FILENAME
 from spotify_dl.resolver import MatchStore, TrackResolver, is_approved_decision
 
 HLS_FALLBACK_FORMAT = (
@@ -109,27 +110,22 @@ def convert_webm_to_mp3(webm_path, mp3_path):
 
 
 INTERMEDIATE_SUFFIXES = (".webm", ".m4a", ".opus", ".ogg", ".mp4")
-FETCH_DIR_PREFIX = ".fetch-"
+# A fetch directory this old belongs to a run that was killed.
+ABANDONED_FETCH_SECONDS = 24 * 60 * 60
 # An MP3 that differs from its approved source by more than this is not it.
 DURATION_TOLERANCE_SECONDS = 3.0
 
 
-def convert_fetched_audio(attempt_dirs, mp3_path):
-    """Convert audio an attempt fetched but yt-dlp did not turn into MP3.
-
-    Only complete files inside this fetch's own attempt directories are
-    considered. Those directories were empty when the fetch began, so whatever
-    is in them came from the approved source.
-    Returns True if the MP3 now exists.
-    """
-    for attempt_dir in attempt_dirs:
-        for name in sorted(os.listdir(attempt_dir)):
-            if not name.endswith(INTERMEDIATE_SUFFIXES):
-                continue
-            log.info("Found unconverted audio: %s", name)
-            if convert_webm_to_mp3(path.join(attempt_dir, name), mp3_path):
-                return True
-    return False
+def remove_abandoned_fetch_dirs(save_path):
+    """Delete working directories left in a folder by runs that were killed."""
+    cutoff = time.time() - ABANDONED_FETCH_SECONDS
+    for entry in os.scandir(save_path):
+        if (
+            entry.name.startswith(FETCH_DIR_PREFIX)
+            and entry.is_dir(follow_symlinks=False)
+            and entry.stat(follow_symlinks=False).st_mtime < cutoff
+        ):
+            shutil.rmtree(entry.path, ignore_errors=True)
 
 
 def media_duration_seconds(file_path):
@@ -142,26 +138,150 @@ def media_duration_seconds(file_path):
     return float(length) if length else None
 
 
-def source_length_problem(mp3_path, decision, *, trimmed=False):
+def removed_seconds(chapters, categories):
+    """Return how much audio SponsorBlock's segments in ``categories`` cover."""
+    spans = sorted(
+        (float(chapter["start_time"]), float(chapter["end_time"]))
+        for chapter in chapters or []
+        if chapter.get("category") in categories
+    )
+    total = 0.0
+    covered_to = 0.0
+    for start, stop in spans:
+        start = max(start, covered_to)
+        if stop > start:
+            total += stop - start
+            covered_to = stop
+    return total
+
+
+def source_length_problem(mp3_path, decision, *, fetched=None, cut_categories=()):
     """Say why a fetched MP3 cannot be its approved source, or return None.
 
     The resolver approved one video and recorded its length. A fetch that was
     cut short, lost or repeated fragments, or was converted only in part
     yields a file of another length, and nothing else in the pipeline looks at
-    the audio again. ``trimmed`` is set when SponsorBlock may have removed
-    segments, which only ever shortens a file.
+    the audio again.
+
+    ``fetched`` is what yt-dlp reported while fetching: the video's own
+    ``duration``, used when the decision records none (manual approvals), and
+    the SponsorBlock ``chapters`` it found. Segments in ``cut_categories`` are
+    removed from the audio on purpose, so the file may be shorter by exactly
+    that much and no more.
     """
+    fetched = fetched or {}
     expected_ms = ((decision or {}).get("source") or {}).get("duration_ms")
-    if not expected_ms:
+    expected = float(expected_ms) / 1000.0 if expected_ms else fetched.get("duration")
+    if not expected:
         return None
-    expected = float(expected_ms) / 1000.0
     actual = media_duration_seconds(mp3_path)
     if actual is None:
         return "its length cannot be read"
-    too_long = actual > expected + DURATION_TOLERANCE_SECONDS
-    too_short = not trimmed and actual < expected - DURATION_TOLERANCE_SECONDS
-    if too_long or too_short:
+    shortest = (
+        expected
+        - removed_seconds(fetched.get("chapters"), cut_categories)
+        - DURATION_TOLERANCE_SECONDS
+    )
+    if actual > expected + DURATION_TOLERANCE_SECONDS or actual < shortest:
         return f"it is {actual:.1f} s long and its approved source is {expected:.1f} s"
+    return None
+
+
+def fetch_verified_mp3(attempts, workdir, file_name, decision, name):
+    """Try each way of fetching the approved video; return a checked MP3 path.
+
+    Every attempt runs in a new subdirectory of ``workdir``. yt-dlp takes a
+    file already at a download's name for that download and resumes a partial
+    one, and the fallbacks share partial-file names, so neither earlier runs
+    nor earlier attempts may leave anything where an attempt works. The MP3 an
+    attempt yields is accepted only if it has the approved source's length;
+    otherwise the next attempt gets its turn. Returns None when none succeeds.
+    """
+    for index, (attempt_opts, source_url, description) in enumerate(attempts):
+        attempt_dir = path.join(workdir, str(index))
+        os.mkdir(attempt_dir)
+        fetched = {}
+
+        def remember(status, fetched=fetched):
+            info = status.get("info_dict") or {}
+            if info.get("duration"):
+                fetched["duration"] = float(info["duration"])
+            if info.get("sponsorblock_chapters") is not None:
+                fetched["chapters"] = info["sponsorblock_chapters"]
+
+        options = {
+            **attempt_opts,
+            "outtmpl": path.join(attempt_dir, f"{file_name}.%(ext)s"),
+            "postprocessor_hooks": [remember],
+            # yt-dlp otherwise drops a fragment it cannot fetch and reports
+            # the shortened download as a success.
+            "skip_unavailable_fragments": False,
+        }
+        mp3_path = path.join(attempt_dir, f"{file_name}.mp3")
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                ydl.download([source_url])
+            if not path.exists(mp3_path):
+                continue
+        except Exception as e:  # skipcq: PYL-W0703
+            log.debug(e)
+            # A conversion that died can leave part of an MP3 behind. Convert
+            # the complete download again rather than keep it. Only a file at
+            # the download's exact name counts: "<name>.temp.webm" and
+            # "<name>.webm.part" are unfinished.
+            if path.exists(mp3_path):
+                os.remove(mp3_path)
+            complete = [
+                candidate
+                for candidate in (
+                    path.join(attempt_dir, f"{file_name}{suffix}")
+                    for suffix in INTERMEDIATE_SUFFIXES
+                )
+                if path.exists(candidate)
+            ]
+            if not complete or not convert_webm_to_mp3(complete[0], mp3_path):
+                continue
+            print(f"Recovered {file_name}.mp3 via manual conversion")
+
+        cut_categories = {
+            category
+            for postprocessor in options.get("postprocessors", [])
+            for category in postprocessor.get("remove_sponsor_segments", [])
+        }
+        problem = source_length_problem(
+            mp3_path, decision, fetched=fetched, cut_categories=cut_categories
+        )
+        if problem:
+            # machine-readable marker consumed by the web UI progress parser
+            print(f"Discarded {file_name}.mp3, {problem}")
+            log.warning("Discarded the %s of %s: %s", description, name, problem)
+            continue
+        log.info("Downloaded %s through %s", name, description)
+        return mp3_path
+    return None
+
+
+def fetch_unconverted(attempts, workdir, file_name, name):
+    """Fetch the approved video without converting it; return the file's path."""
+    for index, (attempt_opts, source_url, description) in enumerate(attempts):
+        attempt_dir = path.join(workdir, str(index))
+        os.mkdir(attempt_dir)
+        options = {
+            **attempt_opts,
+            "outtmpl": path.join(attempt_dir, f"{file_name}.%(ext)s"),
+            "skip_unavailable_fragments": False,
+        }
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                ydl.download([source_url])
+        except Exception as e:  # skipcq: PYL-W0703
+            log.debug(e)
+            continue
+        for suffix in INTERMEDIATE_SUFFIXES:
+            candidate = path.join(attempt_dir, f"{file_name}{suffix}")
+            if path.exists(candidate):
+                log.info("Downloaded %s through %s", name, description)
+                return candidate
     return None
 
 
@@ -362,6 +482,7 @@ def find_and_download_songs(kwargs):
             if save_path not in files:
                 path_files = set()
                 files[save_path] = path_files
+                remove_abandoned_fetch_dirs(save_path)
             else:
                 path_files = files[save_path]
 
@@ -449,89 +570,35 @@ def find_and_download_songs(kwargs):
             if kwargs.get("youtube_progressive_fallback"):
                 attempts.append(progressive_attempt)
 
-            # Fetch into a directory that did not exist a moment ago. yt-dlp
-            # takes a file already at a download's name for that download and
-            # resumes any partial one, and nothing on disk records which video
-            # such a file came from. In an empty directory there is nothing to
-            # pick up, and the finished MP3 replaces the cached one in a single
-            # step, so an interrupted fetch leaves the old file as it was.
+            # Fetch into a directory that did not exist a moment ago, check
+            # the result, tag it there, and only then move it over the cached
+            # file in one step. Nothing on disk can be mistaken for this
+            # download, and a fetch that fails or is killed, at any point,
+            # leaves the old file exactly as it was.
             workdir = tempfile.mkdtemp(prefix=FETCH_DIR_PREFIX, dir=save_path)
             try:
-                downloaded = False
-                attempt_dirs = []
-                for index, (attempt_opts, source_url, description) in enumerate(
-                    attempts
-                ):
-                    # Attempts must not share partial files either: the HLS
-                    # and progressive fallbacks both write "<name>.mp4.part".
-                    attempt_dir = path.join(workdir, str(index))
-                    os.mkdir(attempt_dir)
-                    attempt_dirs.append(attempt_dir)
-                    attempt_opts = {
-                        **attempt_opts,
-                        "outtmpl": path.join(attempt_dir, f"{file_name}.%(ext)s"),
-                    }
-                    try:
-                        with yt_dlp.YoutubeDL(attempt_opts) as ydl:
-                            ydl.download([source_url])
-                        downloaded = True
-                        log.info("Downloaded %s through %s", name, description)
-                        break
-                    except Exception as e:  # skipcq: PYL-W0703
-                        log.debug(e)
-
-                if not downloaded:
-                    print(f"Failed to download {name}, make sure yt_dlp is up to date")
-
                 if kwargs["skip_mp3"]:
-                    finished = [
-                        path.join(attempt_dir, found)
-                        for attempt_dir in attempt_dirs
-                        for found in sorted(os.listdir(attempt_dir))
-                        if found.endswith(INTERMEDIATE_SUFFIXES)
-                    ]
-                    if not finished:
+                    finished = fetch_unconverted(attempts, workdir, file_name, name)
+                    if finished is None:
+                        print(f"Failed to download {name}, make sure yt_dlp is up to date")
                         log.warning("Download may have failed for: %s", name)
                         continue
                     os.replace(
-                        finished[0],
-                        path.join(save_path, path.basename(finished[0])),
+                        finished, path.join(save_path, path.basename(finished))
                     )
                     continue
 
-                fetched_mp3 = next(
-                    (
-                        candidate
-                        for candidate in (
-                            path.join(attempt_dir, f"{file_name}.mp3")
-                            for attempt_dir in attempt_dirs
-                        )
-                        if path.exists(candidate)
-                    ),
-                    None,
+                fetched_mp3 = fetch_verified_mp3(
+                    attempts, workdir, file_name, decision, name
                 )
                 if fetched_mp3 is None:
-                    # yt-dlp fetched the audio but did not convert it
-                    fetched_mp3 = path.join(workdir, f"{file_name}.mp3")
-                    if convert_fetched_audio(attempt_dirs, fetched_mp3):
-                        print(f"Recovered {file_name}.mp3 via manual conversion")
-                    else:
-                        log.warning("Download may have failed for: %s", name)
-                        continue
-
-                problem = source_length_problem(
-                    fetched_mp3,
-                    decision,
-                    trimmed=bool(sponsorblock_postprocessor),
-                )
-                if problem:
-                    log.warning("Discarding the download of %s: %s", name, problem)
+                    print(f"Failed to download {name}, make sure yt_dlp is up to date")
+                    log.warning("Download may have failed for: %s", name)
                     continue
+                set_tags(temp, fetched_mp3, kwargs)
                 os.replace(fetched_mp3, mp3file_path)
             finally:
                 shutil.rmtree(workdir, ignore_errors=True)
-
-            set_tags(temp, mp3file_path, kwargs)
         if kwargs["remove_trailing_tracks"] == "y":
             for save_path in files:
                 for f in os.listdir(save_path):

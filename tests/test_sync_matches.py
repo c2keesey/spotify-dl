@@ -198,6 +198,22 @@ def test_changed_manual_source_cannot_relabel_existing_audio():
     assert get_verified_cache_entry(manifest, "spotify-id") is None
 
 
+def test_manual_approval_does_not_bless_a_file_of_unrecorded_origin():
+    approved = decision()
+    entry = {
+        "filename": "Artist - Track.mp3",
+        "reconciled": True,
+        "match_status": "verified",
+        "match": approved,
+    }
+    manifest = {"cache": {"spotify-id": entry}, "matches": {"spotify-id": approved}}
+
+    apply_manual_decision(manifest, "spotify-id", decision("manual"))
+
+    assert entry["match_status"] == "stale"
+    assert get_verified_cache_entry(manifest, "spotify-id") is None
+
+
 def test_same_source_manual_approval_keeps_existing_audio_available():
     entry = {
         "filename": "track.mp3",
@@ -421,6 +437,112 @@ def test_names_one_filesystem_entry_can_hold_are_not_fetched_together(
         )
     else:
         assert result["lower"]["filename"] == "Artist - Kiss of Death.mp3"
+
+
+def test_names_that_match_only_after_folding_are_one_name():
+    """Case folding can undo normalisation: these two are one file on APFS."""
+
+    assert sync._name_key("\u0390x.mp3") == sync._name_key("\u03aa\u0301X.mp3")
+    assert sync._name_key("Cafe\u0301.MP3") == sync._name_key("caf\u00e9.mp3")
+    assert sync._name_key("Track.mp3") != sync._name_key("Other.mp3")
+
+
+def test_a_file_only_an_unapproved_track_touched_is_nobodys_download(
+    monkeypatch, tmp_path
+):
+    """Something wrote the file, but not a fetch of an approved source."""
+
+    cache_dir = _cache(tmp_path)
+    target = cache_dir / "Artist - Track.mp3"
+
+    class WritesForTheRejectedTrack(_FakeDownloader):
+        def __call__(self, **kwargs):
+            decisions = super().__call__(**kwargs)
+            if "first" in decisions:
+                target.write_text("written while the rejected track was handled")
+            return decisions
+
+    downloader = WritesForTheRejectedTrack(
+        cache_dir,
+        {"first": decision("rejected"), "second": _approved("second-video")},
+    )
+
+    result = _run_batch(
+        monkeypatch, tmp_path, downloader, [_track("first"), _track("second")]
+    )
+
+    # The second track is fetched for real rather than handed that file.
+    assert downloader.calls == [(["first"], False), (["second"], False)]
+    assert result["first"]["filename"] is None
+    assert result["second"]["filename"] == "Artist - Track.mp3"
+    assert target.read_text() == "audio of second-video"
+
+
+def test_a_batch_that_raises_reports_nothing_downloaded(monkeypatch, tmp_path):
+    cache_dir = _cache(tmp_path)
+    existing = cache_dir / "Artist - Track.mp3"
+    existing.write_text("old audio")
+
+    def broken(**kwargs):
+        raise RuntimeError("cover art server unreachable")
+
+    monkeypatch.setattr(sync, "download_songs", broken)
+
+    result = sync.download_to_cache_batch(
+        [_track("spotify-id")],
+        cache_dir,
+        {"_match_store_path": str(tmp_path / "matches.json")},
+    )
+
+    assert result == {"spotify-id": {"filename": None, "match": None}}
+    assert existing.read_text() == "old audio"
+
+
+def test_the_batch_is_fetched_with_the_cores_it_was_given(monkeypatch, tmp_path):
+    cache_dir = _cache(tmp_path)
+    cores = []
+
+    def download(**kwargs):
+        cores.append(kwargs["multi_core"])
+        return {}
+
+    monkeypatch.setattr(sync, "download_songs", download)
+
+    sync.download_to_cache_batch(
+        [_track("a"), _track("b", name="Other"), _track("c")],
+        cache_dir,
+        {"_match_store_path": str(tmp_path / "matches.json")},
+        multi_core=4,
+    )
+
+    # The batch in parallel; the second track of a name alone afterwards.
+    assert cores == [4, 0]
+
+
+def test_a_copy_written_over_the_same_file_still_counts_as_fetched(
+    monkeypatch, tmp_path
+):
+    """Same inode, new content: the downloader may rewrite in place."""
+
+    cache_dir = _cache(tmp_path)
+    existing = cache_dir / "Artist - Track.mp3"
+    existing.write_text("old audio")
+
+    def rewrite_in_place(**kwargs):
+        with open(existing, "r+") as handle:
+            handle.truncate(0)
+            handle.write("new audio, longer")
+        return {"spotify-id": _approved("approved-video")}
+
+    monkeypatch.setattr(sync, "download_songs", rewrite_in_place)
+
+    result = sync.download_to_cache_batch(
+        [_track("spotify-id")],
+        cache_dir,
+        {"_match_store_path": str(tmp_path / "matches.json")},
+    )
+
+    assert result["spotify-id"]["filename"] == "Artist - Track.mp3"
 
 
 def test_interrupted_batch_leaves_the_cached_files_in_place(monkeypatch, tmp_path):

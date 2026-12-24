@@ -563,10 +563,11 @@ def test_quoted_title_round_trips_into_download_filename(monkeypatch, tmp_path):
     )
 
     expected_path = tmp_path / "Haddaway - What Is Love - 7# Mix.mp3"
-    # Fetched under the same name in a directory of its own, then moved in.
+    # Fetched and tagged under the same name in a directory of its own, then
+    # moved in.
     assert [Path(output).name for output in output_paths] == [expected_path.name]
     assert Path(output_paths[0]).parent.parent.parent == tmp_path
-    assert tagged_paths == [str(expected_path)]
+    assert tagged_paths == output_paths
     assert expected_path.read_bytes() == b"audio"
     assert [found.name for found in tmp_path.iterdir() if found.is_dir()] == []
 
@@ -662,6 +663,10 @@ def test_downloader_can_prefer_hls_before_audio_only(monkeypatch, tmp_path):
 
         def download(self, urls):
             attempts.append((self.options, urls))
+            # The HLS stream arrives as an mp4.
+            Path(self.options["outtmpl"].replace("%(ext)s", "mp4")).write_bytes(
+                b"video"
+            )
 
     monkeypatch.setattr(youtube.yt_dlp, "YoutubeDL", FakeYoutubeDL)
     reference_file = tmp_path / "tracks.log"
@@ -696,6 +701,7 @@ def test_downloader_can_prefer_hls_before_audio_only(monkeypatch, tmp_path):
     )
 
     assert len(attempts) == 1
+    assert (tmp_path / "Artist - Pinned.mp4").read_bytes() == b"video"
     assert attempts[0][1] == [
         "https://www.youtube.com/watch?v=approved-video"
     ]
