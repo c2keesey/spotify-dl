@@ -392,10 +392,11 @@ def _file_identity(file_path):
 def _name_key(filename):
     """Return one key for names a filesystem may store as a single file.
 
-    Case folding can undo normalisation, so normalise again afterwards.
+    Canonical caseless matching: decompose, fold, decompose again. Folding
+    can undo normalisation, and composing first misses some title-case forms.
     """
     return unicodedata.normalize(
-        "NFC", unicodedata.normalize("NFC", filename).casefold()
+        "NFD", unicodedata.normalize("NFD", filename).casefold()
     )
 
 

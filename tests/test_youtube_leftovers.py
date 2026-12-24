@@ -168,6 +168,10 @@ def test_every_attempt_starts_in_an_empty_directory_of_its_own(
     ]
     directories = [Path(o["outtmpl"]).parent for o in LeavesAPartialFile.options_seen]
     assert len(set(directories)) == 3
+    assert [o["format"] for o in LeavesAPartialFile.options_seen[1:]] == [
+        yt.HLS_FALLBACK_FORMAT,
+        yt.PROGRESSIVE_FALLBACK_FORMAT,
+    ]
     assert LeavesAPartialFile.found_on_arrival == [[], [], []]
     for directory in directories:
         assert directory.parent.parent == tmp_path
@@ -331,6 +335,66 @@ def test_the_fallback_stream_is_recognised_as_fetched_audio(
     assert (tmp_path / "Artist - Track.mp3").read_bytes() == GOOD
 
 
+def test_a_conversion_by_hand_is_checked_like_any_other(
+    tmp_path, monkeypatch, lengths, capsys
+):
+    cached = _cached(tmp_path)
+
+    class ConversionDied(_Downloader):
+        def fetch(self, attempt):
+            self.path("webm").write_bytes(b"approved audio, unconverted")
+            raise RuntimeError("ffmpeg post-processing failed")
+
+    def converts_only_part(origin, target):
+        Path(target).write_bytes(b"part of the audio")
+        return True
+
+    _download_one(tmp_path, monkeypatch, ConversionDied, convert=converts_only_part)
+
+    assert cached.read_bytes() == b"old audio"
+    assert "Saved" not in capsys.readouterr().out
+
+
+def test_a_failed_conversion_by_hand_recovers_nothing(
+    tmp_path, monkeypatch, lengths, capsys
+):
+    class ConversionDied(_Downloader):
+        def fetch(self, attempt):
+            self.path("webm").write_bytes(b"approved audio, unconverted")
+            raise RuntimeError("ffmpeg post-processing failed")
+
+    conversions = _download_one(tmp_path, monkeypatch, ConversionDied)
+
+    assert len(conversions) == 1
+    printed = capsys.readouterr().out
+    assert "Recovered" not in printed and "Saved" not in printed
+    assert _everything_in(tmp_path) == []
+
+
+def test_an_attempt_that_yields_no_mp3_is_passed_over(
+    tmp_path, monkeypatch, lengths
+):
+    cached = _cached(tmp_path)
+    judged = []
+    measure = yt.media_duration_seconds
+    monkeypatch.setattr(
+        yt,
+        "media_duration_seconds",
+        lambda filename: judged.append(filename) or measure(filename),
+    )
+
+    class NothingThenWhole(_Downloader):
+        def fetch(self, attempt):
+            if attempt:
+                self.path("mp3").write_bytes(GOOD)
+
+    _download_one(tmp_path, monkeypatch, NothingThenWhole, **FALLBACKS)
+
+    assert len(NothingThenWhole.urls_seen) == 2
+    assert len(judged) == 1
+    assert cached.read_bytes() == GOOD
+
+
 # --- each attempt is checked, and a bad one hands over ----------------------
 
 
@@ -368,7 +432,7 @@ def test_a_discarded_attempt_hands_over_to_the_next(
     assert len(HlsLosesFragments.urls_seen) == 3
     assert cached.read_bytes() == GOOD
     printed = capsys.readouterr().out
-    assert printed.count("Discarded Artist - Track.mp3, ") == 2
+    assert printed.count("Saved Artist - Track.mp3") == 1
     assert "Failed to download" not in printed
 
 
@@ -385,8 +449,8 @@ def test_a_track_no_attempt_could_fetch_whole_is_reported_failed(
 
     assert cached.read_bytes() == b"old audio"
     printed = capsys.readouterr().out
-    assert printed.count("Discarded Artist - Track.mp3, ") == 3
-    assert "Failed to download Track, make sure yt_dlp is up to date" in printed
+    assert "Saved" not in printed
+    assert printed.count("Failed to download Track, make sure yt_dlp is up to date") == 1
 
 
 # --- the length check -------------------------------------------------------
@@ -492,6 +556,40 @@ def test_a_manual_approval_is_checked_against_the_videos_own_length(
     assert cached.read_bytes() == (GOOD if kept else b"old audio")
 
 
+@pytest.mark.parametrize("seconds, kept", [(160.0, True), (120.0, False)])
+def test_a_cut_is_excused_once_for_a_manual_approval(
+    tmp_path, monkeypatch, lengths, seconds, kept
+):
+    """After the cut, yt-dlp reports the shortened length as the duration."""
+
+    cached = _cached(tmp_path)
+    lengths[GOOD] = seconds
+
+    class ReportsBeforeAndAfterTheCut(_Fetches):
+        def download(self, urls):
+            (hook,) = self.options["postprocessor_hooks"]
+            hook({"info_dict": {"duration": SOURCE_SECONDS}})
+            hook(
+                {
+                    "info_dict": {
+                        "duration": SOURCE_SECONDS - 40,
+                        "sponsorblock_chapters": [_segment(0, 40)],
+                    }
+                }
+            )
+            self.path("mp3").write_bytes(GOOD)
+
+    _download_one(
+        tmp_path,
+        monkeypatch,
+        ReportsBeforeAndAfterTheCut,
+        source={"video_id": "approved-video", "duration_ms": None},
+        use_sponsorblock="yes",
+    )
+
+    assert cached.read_bytes() == (GOOD if kept else b"old audio")
+
+
 def test_with_no_length_to_compare_the_download_is_kept(tmp_path, monkeypatch, lengths):
     cached = _cached(tmp_path)
     lengths[GOOD] = 60.0
@@ -532,27 +630,79 @@ def test_retry_delay_takes_the_argument_yt_dlp_passes():
     assert [delay(n=n) for n in range(7)] == [2, 4, 8, 16, 32, 60, 60]
 
 
+def _aged(target, seconds):
+    stamp = time.time() - seconds
+    for found in [target, *target.rglob("*")]:
+        os.utime(found, (stamp, stamp), follow_symlinks=False)
+
+
 def test_working_directories_of_killed_runs_are_cleared_away(
     tmp_path, monkeypatch, lengths
 ):
+    long_ago = 2 * yt.ABANDONED_FETCH_SECONDS
     abandoned = tmp_path / f"{yt.FETCH_DIR_PREFIX}killed" / "0"
     abandoned.mkdir(parents=True)
     (abandoned / "Artist - Other.mp3").write_bytes(b"finished by an orphaned ffmpeg")
-    long_ago = time.time() - 2 * yt.ABANDONED_FETCH_SECONDS
-    os.utime(abandoned.parent, (long_ago, long_ago))
-    in_use = tmp_path / f"{yt.FETCH_DIR_PREFIX}running"
-    in_use.mkdir()
+    _aged(abandoned.parent, long_ago)
+    # Old directory, but a file in it was written a moment ago: still in use.
+    still_writing = tmp_path / f"{yt.FETCH_DIR_PREFIX}asleep" / "0"
+    still_writing.mkdir(parents=True)
+    _aged(still_writing.parent, long_ago)
+    (still_writing / "Artist - Slow.webm.part").write_bytes(b"growing")
+    os.utime(still_writing, (time.time() - long_ago,) * 2)
+    os.utime(still_writing.parent, (time.time() - long_ago,) * 2)
+    # Somebody's own folder that happens to share the prefix.
+    not_ours = tmp_path / f"{yt.FETCH_DIR_PREFIX}notes-from-2019"
+    not_ours.mkdir()
+    (not_ours / "keep.txt").write_text("mine")
+    _aged(not_ours, long_ago)
     unrelated = tmp_path / ".stuff"
     unrelated.mkdir()
-    os.utime(unrelated, (long_ago, long_ago))
+    _aged(unrelated, long_ago)
 
     _download_one(tmp_path, monkeypatch, _Fetches)
 
     assert _everything_in(tmp_path) == [
-        f"{yt.FETCH_DIR_PREFIX}running",
+        f"{yt.FETCH_DIR_PREFIX}asleep",
+        f"{yt.FETCH_DIR_PREFIX}asleep/0",
+        f"{yt.FETCH_DIR_PREFIX}asleep/0/Artist - Slow.webm.part",
+        f"{yt.FETCH_DIR_PREFIX}notes-from-2019",
+        f"{yt.FETCH_DIR_PREFIX}notes-from-2019/keep.txt",
         ".stuff",
         "Artist - Track.mp3",
     ]
+
+
+@pytest.mark.parametrize("vanishes_during", ["listing", "dating"])
+def test_clearing_away_survives_another_worker_doing_the_same(
+    tmp_path, monkeypatch, vanishes_during
+):
+    """Workers start together and each clears the folder; one gets there first."""
+
+    for name in ("one", "two", "three"):
+        folder = tmp_path / f"{yt.FETCH_DIR_PREFIX}{name}" / "0"
+        folder.mkdir(parents=True)
+        _aged(folder.parent, 2 * yt.ABANDONED_FETCH_SECONDS)
+    listdir = os.listdir
+    newest_change = yt._newest_change
+
+    def listing_races(target):
+        if Path(target).parent == tmp_path and vanishes_during == "listing":
+            shutil.rmtree(target)
+        return listdir(target)
+
+    def dating_races(target):
+        if vanishes_during == "dating":
+            shutil.rmtree(target)
+        return newest_change(target)
+
+    monkeypatch.setattr(yt.os, "listdir", listing_races)
+    monkeypatch.setattr(yt, "_newest_change", dating_races)
+
+    yt.remove_abandoned_fetch_dirs(str(tmp_path))
+    yt.remove_abandoned_fetch_dirs(str(tmp_path / "no such folder"))
+
+    assert _everything_in(tmp_path) == []
 
 
 def test_removing_tracks_no_longer_in_a_playlist_spares_directories(
@@ -592,3 +742,62 @@ def test_without_mp3_conversion_the_download_itself_is_the_result(
     # A second run keeps it, as yt-dlp itself does.
     _download_one(tmp_path, monkeypatch, FetchesWebm, skip_mp3=True)
     assert FetchesWebm.urls_seen == []
+
+
+def test_without_mp3_conversion_a_failed_attempts_file_is_not_the_result(
+    tmp_path, monkeypatch, capsys
+):
+    class DiesAfterWriting(_Downloader):
+        def fetch(self, attempt):
+            self.path("webm").write_bytes(b"cut off")
+            raise RuntimeError("connection reset")
+
+    _download_one(tmp_path, monkeypatch, DiesAfterWriting, skip_mp3=True, **FALLBACKS)
+
+    assert len(DiesAfterWriting.urls_seen) == 3
+    assert _everything_in(tmp_path) == []
+    printed = capsys.readouterr().out
+    assert printed.count("Failed to download Track, make sure yt_dlp is up to date") == 1
+    assert "Saved" not in printed
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_a_cover_that_cannot_be_fetched_does_not_cost_the_track(
+    tmp_path, monkeypatch
+):
+    song = tmp_path / "tone.mp3"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-ab", "64k", str(song),
+        ],
+        check=True,
+    )
+    timeouts = []
+
+    def unreachable(request, timeout=None):
+        timeouts.append(timeout)
+        raise yt.urllib.error.URLError("cover server unreachable")
+
+    monkeypatch.setattr(yt.urllib.request, "urlopen", unreachable)
+
+    yt.set_tags(
+        ["0"],
+        str(song),
+        {
+            "track_db": [
+                {
+                    "year": "2026",
+                    "num": 1,
+                    "num_tracks": 1,
+                    "genre": "house",
+                    "cover": "https://covers.invalid/one.jpg",
+                }
+            ],
+            "keep_playlist_order": False,
+        },
+    )
+
+    assert timeouts == [yt.COVER_TIMEOUT_SECONDS]
+    assert yt.media_duration_seconds(song) == pytest.approx(2.0, abs=0.2)
+    assert yt.EasyID3(str(song))["genre"] == ["house"]

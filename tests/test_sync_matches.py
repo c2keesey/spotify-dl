@@ -444,6 +444,8 @@ def test_names_that_match_only_after_folding_are_one_name():
 
     assert sync._name_key("\u0390x.mp3") == sync._name_key("\u03aa\u0301X.mp3")
     assert sync._name_key("Cafe\u0301.MP3") == sync._name_key("caf\u00e9.mp3")
+    # Composing before folding splits this letter from its title-case form.
+    assert sync._name_key("\u1fb7.mp3") == sync._name_key("\u0391\u0342\u0345.mp3")
     assert sync._name_key("Track.mp3") != sync._name_key("Other.mp3")
 
 

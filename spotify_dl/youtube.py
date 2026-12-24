@@ -110,22 +110,52 @@ def convert_webm_to_mp3(webm_path, mp3_path):
 
 
 INTERMEDIATE_SUFFIXES = (".webm", ".m4a", ".opus", ".ogg", ".mp4")
-# A fetch directory this old belongs to a run that was killed.
-ABANDONED_FETCH_SECONDS = 24 * 60 * 60
+# A fetch directory untouched for this long belongs to a run that was killed.
+ABANDONED_FETCH_SECONDS = 7 * 24 * 60 * 60
 # An MP3 that differs from its approved source by more than this is not it.
 DURATION_TOLERANCE_SECONDS = 3.0
+COVER_TIMEOUT_SECONDS = 30
+
+
+def _newest_change(directory):
+    """Return when anything in a fetch directory was last written."""
+    newest = os.stat(directory, follow_symlinks=False).st_mtime
+    for root, folders, files in os.walk(directory):
+        for name in folders + files:
+            newest = max(
+                newest,
+                os.stat(path.join(root, name), follow_symlinks=False).st_mtime,
+            )
+    return newest
 
 
 def remove_abandoned_fetch_dirs(save_path):
-    """Delete working directories left in a folder by runs that were killed."""
+    """Delete working directories left in a folder by runs that were killed.
+
+    Only directories with a download's own layout are touched: nothing inside
+    but numbered attempt folders. Other workers and other runs clear the same
+    folder at the same time, so a directory may vanish at any step; that is
+    their success, not an error here.
+    """
     cutoff = time.time() - ABANDONED_FETCH_SECONDS
-    for entry in os.scandir(save_path):
-        if (
-            entry.name.startswith(FETCH_DIR_PREFIX)
-            and entry.is_dir(follow_symlinks=False)
-            and entry.stat(follow_symlinks=False).st_mtime < cutoff
-        ):
-            shutil.rmtree(entry.path, ignore_errors=True)
+    try:
+        names = os.listdir(save_path)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(FETCH_DIR_PREFIX):
+            continue
+        candidate = path.join(save_path, name)
+        try:
+            if path.islink(candidate) or not path.isdir(candidate):
+                continue
+            if not all(inner.isdigit() for inner in os.listdir(candidate)):
+                continue
+            if _newest_change(candidate) >= cutoff:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(candidate, ignore_errors=True)
 
 
 def media_duration_seconds(file_path):
@@ -204,7 +234,9 @@ def fetch_verified_mp3(attempts, workdir, file_name, decision, name):
 
         def remember(status, fetched=fetched):
             info = status.get("info_dict") or {}
-            if info.get("duration"):
+            # Keep the first value: once segments are cut, later hooks
+            # report the shortened length.
+            if info.get("duration") and "duration" not in fetched:
                 fetched["duration"] = float(info["duration"])
             if info.get("sponsorblock_chapters") is not None:
                 fetched["chapters"] = info["sponsorblock_chapters"]
@@ -252,8 +284,6 @@ def fetch_verified_mp3(attempts, workdir, file_name, decision, name):
             mp3_path, decision, fetched=fetched, cut_categories=cut_categories
         )
         if problem:
-            # machine-readable marker consumed by the web UI progress parser
-            print(f"Discarded {file_name}.mp3, {problem}")
             log.warning("Discarded the %s of %s: %s", description, name, problem)
             continue
         log.info("Downloaded %s through %s", name, description)
@@ -411,14 +441,23 @@ def set_tags(temp, filename, kwargs):
             req = urllib.request.Request(cover)
         else:
             raise ValueError from None
-        with urllib.request.urlopen(req) as resp:  # nosec
-            song_file.tags["APIC"] = APIC(
-                encoding=3,
-                mime="image/jpeg",
-                type=3,
-                desc="Cover",
-                data=resp.read(),
-            )
+        # The tags above are already saved. A cover that cannot be fetched
+        # must neither hang the download nor cost the track.
+        try:
+            with urllib.request.urlopen(  # nosec
+                req, timeout=COVER_TIMEOUT_SECONDS
+            ) as resp:
+                artwork = resp.read()
+        except OSError as error:
+            log.warning("No cover art for %s: %s", path.basename(filename), error)
+            return
+        song_file.tags["APIC"] = APIC(
+            encoding=3,
+            mime="image/jpeg",
+            type=3,
+            desc="Cover",
+            data=artwork,
+        )
     song_file.save()
 
 
@@ -586,6 +625,8 @@ def find_and_download_songs(kwargs):
                     os.replace(
                         finished, path.join(save_path, path.basename(finished))
                     )
+                    # machine-readable marker consumed by the web UI (web.py)
+                    print(f"Saved {path.basename(finished)}")
                     continue
 
                 fetched_mp3 = fetch_verified_mp3(
@@ -597,6 +638,8 @@ def find_and_download_songs(kwargs):
                     continue
                 set_tags(temp, fetched_mp3, kwargs)
                 os.replace(fetched_mp3, mp3file_path)
+                # machine-readable marker consumed by the web UI (web.py)
+                print(f"Saved {file_name}.mp3")
             finally:
                 shutil.rmtree(workdir, ignore_errors=True)
         if kwargs["remove_trailing_tracks"] == "y":

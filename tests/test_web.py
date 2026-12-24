@@ -126,7 +126,7 @@ class FakeProc:
 
 def test_download_success(client, monkeypatch):
     lines = ["Total songs: 1\n", "Initiating download for The Weeknd - Blinding Lights.\n",
-             "[ExtractAudio] Destination: x.mp3\n"]
+             "[ExtractAudio] Destination: x.mp3\n", "Saved x.mp3\n"]
     monkeypatch.setattr(web.subprocess, "Popen", lambda *a, **k: FakeProc(lines, 0))
     r = client.post("/api/download", json={"urls": ["https://open.spotify.com/track/abc"], "output": ""})
     # run_job runs in a daemon thread; poll the in-memory job until it settles
@@ -167,6 +167,7 @@ def test_progress_names_failed_track():
     log = [
         "Total songs: 3",
         "[ExtractAudio] Destination: a.mp3",
+        "Saved a.mp3",
         "Failed to download The Beatles - Yesterday, make sure yt_dlp is up to date",
         "No search results found for Obscure Artist - B-side, skipping.   youtube.py:322",
     ]
@@ -190,25 +191,87 @@ def test_progress_names_rejected_source_as_unmatched():
     assert p["unmatched"] == ["Player Dave - Watch Your Thoughts"]
 
 
-def test_progress_takes_back_a_download_that_was_discarded():
-    """yt-dlp announces the conversion before the result has been checked."""
+def test_progress_counts_what_was_saved_not_what_was_converted():
+    """yt-dlp announces every conversion, kept or not, before it is checked."""
 
     log = [
-        "Total songs: 2",
+        "Total songs: 3",
         "Initiating download for Artist - Short.",
         "[ExtractAudio] Destination: /music/.fetch-abc/0/Artist - Short.mp3",
-        "Discarded Artist - Short.mp3, it is 61.0 s long and its approved source is 200.0 s",
         "Failed to download Short, make sure yt_dlp is up to date",
-        "Initiating download for Artist - Whole.",
-        "[ExtractAudio] Destination: /music/.fetch-def/0/Artist - Whole.mp3",
-        "Discarded Artist - Whole.mp3, it is 61.0 s long and its approved source is 200.0 s",
-        "[ExtractAudio] Destination: /music/.fetch-def/1/Artist - Whole.mp3",
+        "Initiating download for Artist - Second Try.",
+        "[ExtractAudio] Destination: /music/.fetch-def/0/Artist - Second Try.mp3",
+        "[ExtractAudio] Destination: /music/.fetch-def/1/Artist - Second Try.mp3",
+        "Saved Artist - Second Try.mp3",
+        "Initiating download for Artist - Converted By Hand.",
+        "[ExtractAudio] Destination: /music/.fetch-ghi/0/Artist - Converted By Hand.mp3",
+        "Recovered Artist - Converted By Hand.mp3 via manual conversion",
+        "Saved Artist - Converted By Hand.mp3",
     ]
 
     p = web.parse_progress(log)
 
-    assert p["total"] == 2 and p["done"] == 1 and p["failed"] == 1
+    assert p["total"] == 3 and p["done"] == 2 and p["failed"] == 1
     assert p["failed_tracks"] == ["Short"]
+
+
+def _folder_with_an_abandoned_download(tmp_path):
+    playlist = tmp_path / "Road Trip"
+    playlist.mkdir()
+    finished = playlist / "song1.mp3"
+    finished.write_text("x")
+    working = playlist / ".fetch-killed" / "0"
+    working.mkdir(parents=True)
+    (working / "song1.mp3").write_text("left by a killed run")
+    return playlist, finished
+
+
+def test_library_does_not_count_a_downloads_working_files(client, tmp_path):
+    _folder_with_an_abandoned_download(tmp_path)
+
+    d = client.get("/api/library", params={"path": str(tmp_path)}).json()
+
+    assert next(f for f in d["folders"] if f["name"] == "Road Trip")["tracks"] == 1
+
+
+def test_not_imported_count_ignores_a_downloads_working_files(
+    client, monkeypatch, tmp_path
+):
+    playlist, finished = _folder_with_an_abandoned_download(tmp_path)
+    offered = []
+    monkeypatch.setattr(web.rekordbox, "is_rekordbox_running", lambda: False)
+    monkeypatch.setattr(web.rekordbox, "load_tracks", lambda: [])
+    monkeypatch.setattr(
+        web.rekordbox,
+        "find_duplicates",
+        lambda files, tracks: (offered.extend(files) or list(files), []),
+    )
+    monkeypatch.setattr(
+        web.rekordbox, "_dedup_within_batch", lambda new: (list(new), [])
+    )
+    web.invalidate_not_imported_cache()
+
+    d = client.get("/api/dj/status", params={"path": str(playlist)}).json()
+
+    assert offered == [str(finished)]
+    assert d["not_imported"] == 1
+
+
+def test_imports_never_take_a_downloads_working_files(client, monkeypatch, tmp_path):
+    playlist, finished = _folder_with_an_abandoned_download(tmp_path)
+    imported = []
+
+    def record(paths):
+        imported.append(list(paths))
+        return {"imported": list(paths), "skipped_duplicates": []}
+
+    monkeypatch.setattr(web.rekordbox, "is_rekordbox_running", lambda: False)
+    monkeypatch.setattr(web.rekordbox, "import_files", record)
+
+    assert client.post("/api/dj/import", json={"path": str(playlist)}).status_code == 200
+    REAL_AUTO_IMPORT(str(playlist))
+
+    assert imported == [[str(finished)], [str(finished)]]
 
 
 def test_folder_scans_skip_download_working_directories(tmp_path):
@@ -229,8 +292,8 @@ def test_folder_scans_skip_download_working_directories(tmp_path):
 def test_progress_dedupes_and_counts_unnamed():
     log = [
         "Total songs: 5",
-        "[ExtractAudio] Destination: a.mp3",
-        "[ExtractAudio] Destination: b.mp3",
+        "Saved a.mp3",
+        "Saved b.mp3",
         "Failed to download Same Song, make sure yt_dlp is up to date",
         "Failed to download Same Song, make sure yt_dlp is up to date",
     ]
@@ -835,7 +898,7 @@ def test_dj_audio_db_error_is_503(client, monkeypatch):
 
 
 def test_run_job_auto_imports_on_success(client, monkeypatch, tmp_path):
-    lines = ["Total songs: 1\n", "[ExtractAudio] Destination: x.mp3\n"]
+    lines = ["Total songs: 1\n", "Saved x.mp3\n"]
     monkeypatch.setattr(web.subprocess, "Popen", lambda *a, **k: FakeProc(lines, 0))
     imported = []
     monkeypatch.setattr(web, "auto_import",
@@ -864,7 +927,7 @@ def test_run_job_scopes_auto_import_to_own_output(client, monkeypatch, tmp_path)
     def popen_that_downloads(*a, **k):
         (tmp_path / "fresh.mp3").write_text("x")       # the job's own new file
         return FakeProc(["Total songs: 1\n",
-                         "[ExtractAudio] Destination: fresh.mp3\n"], 0)
+                         "Saved fresh.mp3\n"], 0)
 
     monkeypatch.setattr(web.subprocess, "Popen", popen_that_downloads)
     captured = []
@@ -896,7 +959,7 @@ def test_auto_import_skips_when_rekordbox_open(monkeypatch, tmp_path):
 def test_download_never_reaches_real_auto_import(client, monkeypatch, tmp_path):
     """Even in the dangerous state (rekordbox closed), a successful download job
     must not reach rekordbox.import_files — the autouse stub protects every test."""
-    lines = ["Total songs: 1\n", "[ExtractAudio] Destination: x.mp3\n"]
+    lines = ["Total songs: 1\n", "Saved x.mp3\n"]
     monkeypatch.setattr(web.subprocess, "Popen", lambda *a, **k: FakeProc(lines, 0))
     imported = []
     monkeypatch.setattr(web.rekordbox, "import_files", lambda paths: imported.append(paths))

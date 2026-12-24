@@ -55,14 +55,13 @@ TOTAL_RE = re.compile(r"^Total songs: (\d+)")
 SC_SET_RE = re.compile(r"Saving (\d+) SoundCloud tracks")
 SC_TRACK_RE = re.compile(r"Saving SoundCloud track ")
 TRACK_START_RE = re.compile(r"^Initiating download for (.+)\.$")
+# A track counts once its file is in place. yt-dlp's own
+# "[ExtractAudio] Destination:" line comes before the result is checked, and
+# again for every attempt, so it says nothing about what was kept.
 TRACK_DONE_RE = re.compile(
-    r"\[ExtractAudio\] Destination: "
+    r"^Saved .+\.(?:mp3|webm|m4a|opus|ogg|mp4)$"
     r"|already exists, we do not overwrite"
-    r"|Recovered .* via manual conversion"
 )
-# A converted file that turned out not to be the approved source: yt-dlp has
-# already printed its "[ExtractAudio] Destination:" line, so take it back.
-TRACK_DISCARD_RE = re.compile(r"^Discarded .+\.mp3, ")
 TRACK_FAIL_RE = re.compile(r"^Failed to download:?\s+(.+?)(?:,\s*(?:make sure|please ensure)\b.*)?$")
 NO_MATCH_RE = re.compile(r"No (?:valid )?search results.*?\bfor (.+?),")
 NO_VERIFIED_RE = re.compile(r"No verified source for (.+?) \([^)]+\), skipping")
@@ -182,8 +181,6 @@ def parse_progress(log):
         elif m := TRACK_START_RE.match(line):
             current = m.group(1)
             pct = 0.0
-        elif TRACK_DISCARD_RE.match(line):
-            done = max(0, done - 1)
         elif TRACK_DONE_RE.search(line):
             done += 1
         elif m := TRACK_FAIL_RE.match(line):
