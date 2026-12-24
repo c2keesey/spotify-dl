@@ -211,6 +211,17 @@ def get_verified_cache_entry(manifest, spotify_id):
     )
 
 
+def is_preview_entry(entry):
+    """Return True when a cache entry's file is a clip, not the whole track.
+
+    spotify-macro stores 30-second previews in this cache for audio analysis,
+    under decisions whose resolution method ends in "_preview". They are
+    verified for that purpose and are not a download of the track.
+    """
+    method = ((entry or {}).get("match") or {}).get("resolution_method")
+    return str(method or "").endswith("_preview")
+
+
 def audit_match_decisions(tracks, manifest, resolver):
     """Resolve tracks without downloading or blessing opaque cache files."""
     counts = {"verified": 0, "ambiguous": 0, "rejected": 0, "manual": 0}
@@ -320,6 +331,10 @@ def classify_sync_actions(
     needs_download = []
     for spotify_id in sorted(current_songs):
         entry = get_verified_cache_entry(manifest, spotify_id)
+        if entry and is_preview_entry(entry):
+            # A clip cached for analysis. It does not belong in a playlist
+            # folder, and its source is not one this downloader can fetch.
+            continue
         if not entry or not (cache_dir / entry["filename"]).exists():
             needs_download.append(spotify_id)
         elif not (playlist_dir / entry["filename"]).exists():
@@ -930,7 +945,7 @@ def run_repair(config_path, dry_run=False):
         copied_this_playlist = 0
         for sid in current_songs:
             entry = get_verified_cache_entry(manifest, sid)
-            if not entry:
+            if not entry or is_preview_entry(entry):
                 continue
 
             filename = entry["filename"]

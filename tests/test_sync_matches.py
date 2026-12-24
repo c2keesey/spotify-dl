@@ -131,6 +131,45 @@ def test_verified_track_is_copied_only_when_playlist_file_is_missing(tmp_path):
     assert present["needs_download"] == []
 
 
+def test_preview_clip_cached_for_analysis_is_not_copied_into_a_playlist(tmp_path):
+    cache_dir = tmp_path / ".cache"
+    playlist_dir = tmp_path / "Playlist"
+    cache_dir.mkdir()
+    playlist_dir.mkdir()
+    preview = decision()
+    preview["resolution_method"] = "spotify_embed_preview"
+    preview["source"]["provider"] = "spotify_embed"
+    preview["source"]["video_id"] = "spotify-preview:clip"
+    soundcloud = decision()
+    soundcloud["resolution_method"] = "soundcloud_isrc"
+    soundcloud["source"]["video_id"] = "soundcloud:whole"
+    manifest = {
+        "cache": {
+            "clip": {
+                "filename": "spotify-preview-clip.mp3",
+                "source_id": "spotify-preview:clip",
+                "match": preview,
+            },
+            "whole": {
+                "filename": "soundcloud-whole.mp3",
+                "source_id": "soundcloud:whole",
+                "match": soundcloud,
+            },
+        },
+        "matches": {"clip": preview, "whole": soundcloud},
+    }
+    for entry in manifest["cache"].values():
+        (cache_dir / entry["filename"]).write_text("audio")
+
+    actions = classify_sync_actions(
+        {"clip": {}, "whole": {}}, {}, manifest, cache_dir, playlist_dir
+    )
+
+    assert actions["needs_copy"] == ["whole"]
+    assert actions["needs_download"] == []
+    assert actions["to_add"] == {"whole"}
+
+
 def test_manual_rejection_invalidates_previously_verified_cache():
     entry = {"filename": "track.mp3", "match": decision("verified")}
     manifest = {
