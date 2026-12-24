@@ -17,9 +17,11 @@ logging.basicConfig(
 )
 console = Console()
 log = logging.getLogger("sdl")
-sentry_sdk.init(
-    "https://fc66a23d79634b9bba1690ea13e289f0@o321064.ingest.sentry.io/2383261"
-)
+# Error reports carry track names, file paths and the machine's hostname, so
+# nothing is sent unless a destination is configured on this machine.
+_SENTRY_DSN = getenv("SPOTIFY_DL_SENTRY_DSN")
+if _SENTRY_DSN:
+    sentry_sdk.init(_SENTRY_DSN)
 
 
 def setLogLevel(level):
