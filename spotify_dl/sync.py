@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -177,13 +178,17 @@ def downloaded_source_id(entry):
 
 
 def get_verified_cache_entry(manifest, spotify_id):
-    """Return a cache entry only when its file provably came from its source.
+    """Return a cache entry only when it records a download of its source.
 
     The decision stored with the file, the current decision and the source
     recorded at download time must all name the same approved source. The
     download record is what ties the bytes on disk to the decision: without
     it, an approved decision attached to a file that was already cached makes
     that file look verified whatever it contains.
+
+    The record says what this entry downloaded, not what the file holds now:
+    two recordings of one title share a cache filename, and the later
+    download replaces the earlier one's audio.
     """
     entry = manifest.get("cache", {}).get(spotify_id)
     if not entry:
@@ -225,9 +230,9 @@ def _record_decision_for_cached_file(entry, decision):
     """Record a new decision beside a file that was not downloaded again.
 
     The file keeps its approval only when the decision it already carried
-    pinned the same approved source. Otherwise the decision describes audio
-    that is not on disk, and the file is marked stale, ambiguous or rejected
-    instead of inheriting it.
+    pinned the same approved source and the entry records a download of that
+    source. Otherwise the decision describes audio that is not on disk, and
+    the file is marked stale, ambiguous or rejected instead of inheriting it.
     """
     cached_decision = entry.get("match")
     cached_video_id = ((cached_decision or {}).get("source") or {}).get(
@@ -239,6 +244,7 @@ def _record_decision_for_cached_file(entry, decision):
         and is_approved_decision(decision)
         and cached_video_id
         and cached_video_id == resolved_video_id
+        and downloaded_source_id(entry) == cached_video_id
     ):
         entry["match"] = decision
         entry["match_status"] = decision["status"]
@@ -253,9 +259,9 @@ def _record_decision_for_cached_file(entry, decision):
 def record_download_outcome(manifest, spotify_id, track, outcome):
     """Persist one batch result and return the filename written, if any.
 
-    When the batch produced no file, whatever is already cached for the
-    track was restored untouched. It must not take on the new decision: that
-    is how files of unrecorded origin became "verified".
+    When the batch fetched nothing for the track, whatever is already cached
+    for it is still there, untouched. It must not take on the new decision:
+    that is how files of unrecorded origin became "verified".
     """
     decision = outcome["match"]
     if decision:
@@ -292,6 +298,7 @@ def apply_manual_decision(manifest, spotify_id, decision):
         decision["status"] == "manual"
         and cached_video_id
         and cached_video_id == manual_video_id
+        and downloaded_source_id(entry) == cached_video_id
     ):
         entry["match"] = decision
         entry["match_status"] = "manual"
@@ -358,50 +365,34 @@ def generate_filename(track, max_bytes=200):
     return filename
 
 
-def download_to_cache_batch(tracks, cache_dir, config, multi_core=0):
-    """
-    Download multiple songs to cache directory using multi-core support.
-    Returns every match decision and a filename only for approved downloads.
-
-    Args:
-        tracks: List of (spotify_id, track_dict) tuples
-        cache_dir: Path to cache directory
-        config: Sync configuration dict
-        multi_core: Number of CPU cores to use (0 = single core)
-    """
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    to_download = []
-    backups = {}
-    for spotify_id, track in tracks:
-        filename = generate_filename(track) + ".mp3"
-        to_download.append((spotify_id, track, filename))
-        file_path = cache_dir / filename
-        if file_path.exists():
-            file_descriptor, backup_path = tempfile.mkstemp(
-                dir=cache_dir, suffix=".spotify-dl-backup"
-            )
-            os.close(file_descriptor)
-            os.replace(file_path, backup_path)
-            backups[spotify_id] = Path(backup_path)
-
-    if not to_download:
-        return {}
-
-    # Prepare batch for download_songs
-    songs_list = [track for _, track, _ in to_download]
-    songs_data = {"urls": [{"save_path": cache_dir, "songs": songs_list}]}
-
-    log.info("Downloading %d songs with %d cores", len(to_download), multi_core or 1)
-
+def _file_identity(file_path):
+    """Return what tells this file apart from any other written to its name."""
     try:
-        decisions = download_songs(
+        stat = os.stat(file_path)
+    except OSError:
+        return None
+    return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _name_key(filename):
+    """Return one key for names a filesystem may store as a single file."""
+    return unicodedata.normalize("NFC", filename).casefold()
+
+
+def _download_batch(batch, cache_dir, config, multi_core, *, no_overwrites):
+    """Resolve and fetch one batch; return the decisions, or {} on an error."""
+    songs_data = {
+        "urls": [{"save_path": cache_dir, "songs": [track for _, track, _ in batch]}]
+    }
+    log.info("Downloading %d songs with %d cores", len(batch), multi_core or 1)
+    try:
+        return download_songs(
             songs=songs_data,
             output_dir=str(cache_dir),
             format_str=config.get("format_str", "bestaudio/best"),
             skip_mp3=config.get("skip_mp3", False),
             keep_playlist_order=False,
-            no_overwrites=True,
+            no_overwrites=no_overwrites,
             remove_trailing_tracks="n",
             use_sponsorblock=config.get("use_sponsorblock", "no"),
             file_name_f=default_filename,
@@ -430,27 +421,103 @@ def download_to_cache_batch(tracks, cache_dir, config, multi_core=0):
         )
     except Exception as e:
         log.error("Batch download error: %s", e)
-        decisions = {}
+        return {}
+
+
+def download_to_cache_batch(tracks, cache_dir, config, multi_core=0):
+    """
+    Download multiple songs to cache directory using multi-core support.
+    Returns every match decision, and a filename only for a track whose
+    approved source was fetched into that file during this call.
+
+    The downloader replaces a cached file only with a finished download, so a
+    track that could not be fetched keeps the file it had, and is reported
+    without a filename. "The file exists" therefore proves nothing here; what
+    counts is that the file at the name changed.
+
+    Cache files are named from artist and title. Two recordings of one song,
+    and names that differ only in case or Unicode form, can be one file. The
+    first track for a name is fetched with the rest of the batch. A later one
+    is taken on its own afterwards: it shares the file when it was approved
+    for the same source, is reported without a filename when the file now
+    holds a different recording, and is fetched normally when the first track
+    produced nothing.
+
+    Args:
+        tracks: List of (spotify_id, track_dict) tuples
+        cache_dir: Path to cache directory
+        config: Sync configuration dict
+        multi_core: Number of CPU cores to use (0 = single core)
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    first_for_name = []
+    later_for_name = []
+    claimed = set()
+    for spotify_id, track in tracks:
+        filename = generate_filename(track) + ".mp3"
+        key = _name_key(filename)
+        (later_for_name if key in claimed else first_for_name).append(
+            (spotify_id, track, filename)
+        )
+        claimed.add(key)
 
     results = {}
-    for spotify_id, track, filename in to_download:
-        file_path = cache_dir / filename
-        decision = decisions.get(spotify_id)
-        approved_filename = (
-            filename if is_approved_decision(decision) and file_path.exists() else None
+    # identity of each file fetched during this call -> the source it holds
+    fetched_sources = {}
+
+    def fetch(batch, cores):
+        before = {
+            spotify_id: _file_identity(cache_dir / filename)
+            for spotify_id, _, filename in batch
+        }
+        decisions = _download_batch(
+            batch, cache_dir, config, cores, no_overwrites=False
         )
-        backup_path = backups.get(spotify_id)
-        if approved_filename:
-            if backup_path:
-                backup_path.unlink()
-        elif backup_path:
-            os.replace(backup_path, file_path)
+        for spotify_id, track, filename in batch:
+            decision = decisions.get(spotify_id)
+            identity = _file_identity(cache_dir / filename)
+            fetched = (
+                is_approved_decision(decision)
+                and identity is not None
+                and identity != before[spotify_id]
+            )
+            if fetched:
+                fetched_sources[identity] = decision["source"]["video_id"]
+            elif is_approved_decision(decision):
+                log.warning("Download may have failed for: %s", track["name"])
+            results[spotify_id] = {
+                "filename": filename if fetched else None,
+                "match": decision,
+            }
+
+    if first_for_name:
+        fetch(first_for_name, multi_core)
+    for item in later_for_name:
+        spotify_id, track, filename = item
+        held_source = fetched_sources.get(_file_identity(cache_dir / filename))
+        if held_source is None:
+            fetch([item], 0)
+            continue
+        # The file was fetched a moment ago for another track. Resolve this
+        # one without fetching: with no_overwrites the existing file is kept.
+        decision = _download_batch(
+            [item], cache_dir, config, 0, no_overwrites=True
+        ).get(spotify_id)
+        same_source = (
+            is_approved_decision(decision)
+            and decision["source"]["video_id"] == held_source
+        )
+        if is_approved_decision(decision) and not same_source:
+            log.warning(
+                "%s was not fetched: %s holds another recording of that title",
+                track["name"],
+                filename,
+            )
         results[spotify_id] = {
-            "filename": approved_filename,
+            "filename": filename if same_source else None,
             "match": decision,
         }
-        if is_approved_decision(decision) and not approved_filename:
-            log.warning("Download may have failed for: %s", track["name"])
 
     return results
 

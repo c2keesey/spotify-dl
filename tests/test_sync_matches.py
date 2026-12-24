@@ -1,4 +1,7 @@
 import json
+import os
+
+import pytest
 
 from spotify_dl import sync
 from spotify_dl.resolver import evaluate_candidates
@@ -174,7 +177,7 @@ def test_same_source_manual_approval_keeps_existing_audio_available():
     assert get_verified_cache_entry(manifest, "spotify-id") is entry
 
 
-def test_failed_source_change_restores_old_file_without_approving_it(
+def test_failed_source_change_keeps_old_file_without_approving_it(
     monkeypatch, tmp_path
 ):
     cache_dir = tmp_path / ".cache"
@@ -207,7 +210,224 @@ def test_failed_source_change_restores_old_file_without_approving_it(
 
     assert result["spotify-id"]["filename"] is None
     assert existing.read_text(encoding="utf-8") == "old audio"
-    assert not list(cache_dir.glob("*.spotify-dl-backup"))
+    assert [found.name for found in cache_dir.iterdir()] == ["Artist - Track.mp3"]
+
+
+def _track(spotify_id, name="Track", artist="Artist"):
+    return (spotify_id, {"spotify_id": spotify_id, "name": name, "artist": artist})
+
+
+def _approved(video_id):
+    approved = decision("verified")
+    approved["source"]["video_id"] = video_id
+    return approved
+
+
+class _FakeDownloader:
+    """Stands in for download_songs: fetches what its script says it can."""
+
+    def __init__(self, cache_dir, decisions, fetchable=None):
+        self.cache_dir = cache_dir
+        self.decisions = decisions
+        self.fetchable = set(decisions) if fetchable is None else set(fetchable)
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        songs = kwargs["songs"]["urls"][0]["songs"]
+        self.calls.append(
+            ([song["spotify_id"] for song in songs], kwargs["no_overwrites"])
+        )
+        for song in songs:
+            spotify_id = song["spotify_id"]
+            target = self.cache_dir / f"{song['artist']} - {song['name']}.mp3"
+            if kwargs["no_overwrites"] and target.exists():
+                continue
+            if spotify_id in self.fetchable and self.decisions[spotify_id][
+                "status"
+            ] in {"verified", "manual"}:
+                fresh = self.cache_dir / f".fresh-{spotify_id}"
+                fresh.write_text(
+                    f"audio of {self.decisions[spotify_id]['source']['video_id']}"
+                )
+                os.replace(fresh, target)
+        return {song["spotify_id"]: self.decisions[song["spotify_id"]] for song in songs}
+
+
+def _run_batch(monkeypatch, tmp_path, downloader, tracks):
+    monkeypatch.setattr(sync, "download_songs", downloader)
+    return sync.download_to_cache_batch(
+        tracks,
+        downloader.cache_dir,
+        {"_match_store_path": str(tmp_path / "matches.json")},
+    )
+
+
+def _cache(tmp_path):
+    cache_dir = tmp_path / ".cache"
+    cache_dir.mkdir()
+    return cache_dir
+
+
+def test_a_file_that_was_already_there_is_not_a_download(monkeypatch, tmp_path):
+    """Approved, and a file at the name, but nothing was fetched."""
+
+    cache_dir = _cache(tmp_path)
+    existing = cache_dir / "Artist - Track.mp3"
+    existing.write_text("audio of unrecorded origin")
+    downloader = _FakeDownloader(
+        cache_dir, {"spotify-id": _approved("approved-video")}, fetchable=[]
+    )
+
+    result = _run_batch(monkeypatch, tmp_path, downloader, [_track("spotify-id")])
+
+    assert downloader.calls == [(["spotify-id"], False)]
+    assert result["spotify-id"]["filename"] is None
+    assert result["spotify-id"]["match"]["source"]["video_id"] == "approved-video"
+    assert existing.read_text() == "audio of unrecorded origin"
+
+
+def test_second_recording_of_a_title_does_not_take_the_firsts_file(
+    monkeypatch, tmp_path
+):
+    cache_dir = _cache(tmp_path)
+    downloader = _FakeDownloader(
+        cache_dir,
+        {
+            "single": _approved("single-video"),
+            "album": _approved("album-video"),
+            "other": _approved("other-video"),
+        },
+    )
+
+    result = _run_batch(
+        monkeypatch,
+        tmp_path,
+        downloader,
+        [_track("single"), _track("album"), _track("other", name="Other")],
+    )
+
+    # The album version is resolved on its own, without fetching.
+    assert downloader.calls == [(["single", "other"], False), (["album"], True)]
+    assert result["single"]["filename"] == "Artist - Track.mp3"
+    assert result["other"]["filename"] == "Artist - Other.mp3"
+    assert result["album"]["filename"] is None
+    assert result["album"]["match"]["source"]["video_id"] == "album-video"
+    assert (cache_dir / "Artist - Track.mp3").read_text() == "audio of single-video"
+
+
+def test_one_recording_under_two_spotify_ids_shares_the_fetch(
+    monkeypatch, tmp_path
+):
+    cache_dir = _cache(tmp_path)
+    downloader = _FakeDownloader(
+        cache_dir,
+        {"single": _approved("same-video"), "reissue": _approved("same-video")},
+    )
+
+    result = _run_batch(
+        monkeypatch, tmp_path, downloader, [_track("single"), _track("reissue")]
+    )
+
+    assert downloader.calls == [(["single"], False), (["reissue"], True)]
+    assert result["single"]["filename"] == "Artist - Track.mp3"
+    assert result["reissue"]["filename"] == "Artist - Track.mp3"
+
+
+def test_a_track_that_cannot_be_fetched_does_not_block_its_namesake(
+    monkeypatch, tmp_path
+):
+    cache_dir = _cache(tmp_path)
+    for blocker in (decision("rejected"), _approved("gone-video")):
+        downloader = _FakeDownloader(
+            cache_dir,
+            {"first": blocker, "second": _approved("second-video")},
+            fetchable=["second"],
+        )
+
+        result = _run_batch(
+            monkeypatch, tmp_path, downloader, [_track("first"), _track("second")]
+        )
+
+        assert downloader.calls == [(["first"], False), (["second"], False)]
+        assert result["first"]["filename"] is None
+        assert result["second"]["filename"] == "Artist - Track.mp3"
+        (cache_dir / "Artist - Track.mp3").unlink()
+
+
+def test_names_one_filesystem_entry_can_hold_are_not_fetched_together(
+    monkeypatch, tmp_path
+):
+    """On a case-insensitive volume "Kiss Of Death" and "Kiss of Death" are one file."""
+
+    cache_dir = _cache(tmp_path)
+    downloader = _FakeDownloader(
+        cache_dir,
+        {"upper": _approved("upper-video"), "lower": _approved("lower-video")},
+    )
+
+    result = _run_batch(
+        monkeypatch,
+        tmp_path,
+        downloader,
+        [_track("upper", name="Kiss Of Death"), _track("lower", name="Kiss of Death")],
+    )
+
+    assert [ids for ids, _ in downloader.calls] == [["upper"], ["lower"]]
+    one_file = len(list(cache_dir.glob("*.mp3"))) == 1
+    assert result["upper"]["filename"] == "Artist - Kiss Of Death.mp3"
+    if one_file:
+        assert result["lower"]["filename"] is None
+        assert (cache_dir / "Artist - Kiss Of Death.mp3").read_text() == (
+            "audio of upper-video"
+        )
+    else:
+        assert result["lower"]["filename"] == "Artist - Kiss of Death.mp3"
+
+
+def test_interrupted_batch_leaves_the_cached_files_in_place(monkeypatch, tmp_path):
+    cache_dir = _cache(tmp_path)
+    existing = cache_dir / "Artist - Track.mp3"
+    existing.write_text("old audio", encoding="utf-8")
+
+    def interrupted(**kwargs):
+        assert existing.read_text(encoding="utf-8") == "old audio"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sync, "download_songs", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        sync.download_to_cache_batch(
+            [_track("spotify-id"), _track("other", name="Other")],
+            cache_dir,
+            {"_match_store_path": str(tmp_path / "matches.json")},
+        )
+
+    assert [found.name for found in cache_dir.iterdir()] == ["Artist - Track.mp3"]
+    assert existing.read_text(encoding="utf-8") == "old audio"
+
+
+def test_failed_refetch_of_an_approved_file_of_unrecorded_origin_marks_it_stale():
+    """The shape of the 363: approved decision on the entry, no download record."""
+
+    approved = decision()
+    entry = {
+        "filename": "Artist - Track.mp3",
+        "reconciled": True,
+        "match_status": "verified",
+        "match": approved,
+    }
+    manifest = {"cache": {"spotify-id": entry}, "matches": {"spotify-id": approved}}
+
+    record_download_outcome(
+        manifest,
+        "spotify-id",
+        {"name": "Track", "artist": "Artist"},
+        {"filename": None, "match": approved},
+    )
+
+    assert entry["match_status"] == "stale"
+    assert "youtube_video_id" not in entry
+    assert get_verified_cache_entry(manifest, "spotify-id") is None
 
 
 def test_successful_source_change_replaces_old_file(monkeypatch, tmp_path):
@@ -269,7 +489,7 @@ def test_successful_source_change_replaces_old_file(monkeypatch, tmp_path):
 
     assert result["spotify-id"]["filename"] == "Artist - Track.mp3"
     assert existing.read_text(encoding="utf-8") == "new audio"
-    assert not list(cache_dir.glob("*.spotify-dl-backup"))
+    assert [found.name for found in cache_dir.iterdir()] == ["Artist - Track.mp3"]
 
 
 def test_audit_emits_decision_without_blessing_opaque_cache():

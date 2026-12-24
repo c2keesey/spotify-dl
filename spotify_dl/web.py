@@ -57,7 +57,7 @@ TRACK_START_RE = re.compile(r"^Initiating download for (.+)\.$")
 TRACK_DONE_RE = re.compile(
     r"\[ExtractAudio\] Destination: "
     r"|already exists, we do not overwrite"
-    r"|Recovered .* from orphan WebM"
+    r"|Recovered .* via manual conversion"
 )
 TRACK_FAIL_RE = re.compile(r"^Failed to download:?\s+(.+?)(?:,\s*(?:make sure|please ensure)\b.*)?$")
 NO_MATCH_RE = re.compile(r"No (?:valid )?search results.*?\bfor (.+?),")

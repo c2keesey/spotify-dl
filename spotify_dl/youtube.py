@@ -6,7 +6,7 @@ import functools
 import shutil
 import multiprocessing
 import subprocess
-import glob as globlib
+import tempfile
 
 import json
 import mutagen
@@ -29,13 +29,18 @@ PROGRESSIVE_FALLBACK_FORMAT = (
 
 
 def bounded_exponential_backoff(
-    attempt,
+    n=0,
     *,
     base_seconds=2.0,
     max_seconds=60.0,
 ):
-    """Return a bounded exponential delay for a 1-indexed retry attempt."""
-    exponent = max(int(attempt) - 1, 0)
+    """Return a bounded exponential delay before retry number ``n + 1``.
+
+    yt-dlp calls its retry sleep functions as ``f(n=retries_so_far)``. With
+    any other parameter name the first retry raises TypeError and the whole
+    download attempt is abandoned.
+    """
+    exponent = max(int(n), 0)
     return min(float(max_seconds), float(base_seconds) * (2 ** exponent))
 
 
@@ -90,7 +95,7 @@ def convert_webm_to_mp3(webm_path, mp3_path):
             timeout=120
         )
         if result.returncode == 0 and path.exists(mp3_path):
-            log.info("Converted orphan WebM to MP3: %s", path.basename(mp3_path))
+            log.info("Converted fetched audio to MP3: %s", path.basename(mp3_path))
             return True
         else:
             log.warning("FFmpeg conversion failed for %s: %s", webm_path, result.stderr[:200])
@@ -103,54 +108,61 @@ def convert_webm_to_mp3(webm_path, mp3_path):
         return False
 
 
-def recover_orphan_webm(file_path):
+INTERMEDIATE_SUFFIXES = (".webm", ".m4a", ".opus", ".ogg", ".mp4")
+FETCH_DIR_PREFIX = ".fetch-"
+# An MP3 that differs from its approved source by more than this is not it.
+DURATION_TOLERANCE_SECONDS = 3.0
+
+
+def convert_fetched_audio(attempt_dirs, mp3_path):
+    """Convert audio an attempt fetched but yt-dlp did not turn into MP3.
+
+    Only complete files inside this fetch's own attempt directories are
+    considered. Those directories were empty when the fetch began, so whatever
+    is in them came from the approved source.
+    Returns True if the MP3 now exists.
     """
-    Check for orphan WebM file and convert to MP3 if found.
-    Returns True if MP3 now exists (either converted or already existed).
-    """
-    mp3_path = f"{file_path}.mp3"
-
-    # MP3 already exists
-    if path.exists(mp3_path):
-        return True
-
-    # Look for any WebM file with this base path
-    webm_pattern = f"{file_path}.*"
-    webm_files = [f for f in globlib.glob(webm_pattern)
-                  if f.endswith(('.webm', '.m4a', '.opus', '.ogg'))]
-
-    if webm_files:
-        webm_path = webm_files[0]
-        log.info("Found orphan audio file: %s", path.basename(webm_path))
-        if convert_webm_to_mp3(webm_path, mp3_path):
-            # Clean up the source file after successful conversion
-            try:
-                os.remove(webm_path)
-                log.info("Cleaned up: %s", path.basename(webm_path))
-            except OSError:
-                pass
-            return True
-
+    for attempt_dir in attempt_dirs:
+        for name in sorted(os.listdir(attempt_dir)):
+            if not name.endswith(INTERMEDIATE_SUFFIXES):
+                continue
+            log.info("Found unconverted audio: %s", name)
+            if convert_webm_to_mp3(path.join(attempt_dir, name), mp3_path):
+                return True
     return False
 
 
-def cleanup_webm_after_download(file_path):
-    """
-    Clean up WebM/audio source files after successful MP3 conversion.
-    """
-    mp3_path = f"{file_path}.mp3"
-    if not path.exists(mp3_path):
-        return
+def media_duration_seconds(file_path):
+    """Return a media file's length in seconds, or None if it cannot be read."""
+    try:
+        media = mutagen.File(file_path)
+    except Exception:  # skipcq: PYL-W0703
+        return None
+    length = getattr(getattr(media, "info", None), "length", None)
+    return float(length) if length else None
 
-    # Find and remove any leftover source files
-    webm_pattern = f"{file_path}.*"
-    for f in globlib.glob(webm_pattern):
-        if f.endswith(('.webm', '.m4a', '.opus', '.ogg')):
-            try:
-                os.remove(f)
-                log.debug("Cleaned up source file: %s", path.basename(f))
-            except OSError:
-                pass
+
+def source_length_problem(mp3_path, decision, *, trimmed=False):
+    """Say why a fetched MP3 cannot be its approved source, or return None.
+
+    The resolver approved one video and recorded its length. A fetch that was
+    cut short, lost or repeated fragments, or was converted only in part
+    yields a file of another length, and nothing else in the pipeline looks at
+    the audio again. ``trimmed`` is set when SponsorBlock may have removed
+    segments, which only ever shortens a file.
+    """
+    expected_ms = ((decision or {}).get("source") or {}).get("duration_ms")
+    if not expected_ms:
+        return None
+    expected = float(expected_ms) / 1000.0
+    actual = media_duration_seconds(mp3_path)
+    if actual is None:
+        return "its length cannot be read"
+    too_long = actual > expected + DURATION_TOLERANCE_SECONDS
+    too_short = not trimmed and actual < expected - DURATION_TOLERANCE_SECONDS
+    if too_long or too_short:
+        return f"it is {actual:.1f} s long and its approved source is {expected:.1f} s"
+    return None
 
 
 def default_filename(**kwargs):
@@ -362,23 +374,19 @@ def find_and_download_songs(kwargs):
             ):
                 print(f"File {mp3file_path} already exists, we do not overwrite it ")
                 continue
-
-            # Try to recover from orphan WebM before downloading
-            if (
-                not kwargs["skip_mp3"]
-                and not path.exists(mp3file_path)
-                and recover_orphan_webm(file_path)
+            if kwargs["skip_mp3"] and any(
+                path.exists(f"{file_path}{suffix}") for suffix in INTERMEDIATE_SUFFIXES
             ):
-                print(f"Recovered {file_name}.mp3 from orphan WebM")
-                set_tags(temp, mp3file_path, kwargs)
+                # Without MP3 conversion the download itself is the result,
+                # and one that is already there is kept.
+                print(f"File {file_path} already exists, we do not overwrite it ")
                 continue
 
-            outtmpl = f"{file_path}.%(ext)s"
+            # "outtmpl" is set per attempt, below.
             ydl_opts = {
                 "proxy": kwargs.get("proxy"),
                 "default_search": "ytsearch",
                 "format": kwargs.get("format_str", "bestaudio/best"),
-                "outtmpl": outtmpl,
                 "postprocessors": sponsorblock_postprocessor.copy(),
                 "noplaylist": True,
                 "no_color": False,
@@ -441,35 +449,94 @@ def find_and_download_songs(kwargs):
             if kwargs.get("youtube_progressive_fallback"):
                 attempts.append(progressive_attempt)
 
-            downloaded = False
-            for attempt_opts, source_url, description in attempts:
-                try:
-                    with yt_dlp.YoutubeDL(attempt_opts) as ydl:
-                        ydl.download([source_url])
-                    downloaded = True
-                    log.info("Downloaded %s through %s", name, description)
-                    break
-                except Exception as e:  # skipcq: PYL-W0703
-                    log.debug(e)
+            # Fetch into a directory that did not exist a moment ago. yt-dlp
+            # takes a file already at a download's name for that download and
+            # resumes any partial one, and nothing on disk records which video
+            # such a file came from. In an empty directory there is nothing to
+            # pick up, and the finished MP3 replaces the cached one in a single
+            # step, so an interrupted fetch leaves the old file as it was.
+            workdir = tempfile.mkdtemp(prefix=FETCH_DIR_PREFIX, dir=save_path)
+            try:
+                downloaded = False
+                attempt_dirs = []
+                for index, (attempt_opts, source_url, description) in enumerate(
+                    attempts
+                ):
+                    # Attempts must not share partial files either: the HLS
+                    # and progressive fallbacks both write "<name>.mp4.part".
+                    attempt_dir = path.join(workdir, str(index))
+                    os.mkdir(attempt_dir)
+                    attempt_dirs.append(attempt_dir)
+                    attempt_opts = {
+                        **attempt_opts,
+                        "outtmpl": path.join(attempt_dir, f"{file_name}.%(ext)s"),
+                    }
+                    try:
+                        with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                            ydl.download([source_url])
+                        downloaded = True
+                        log.info("Downloaded %s through %s", name, description)
+                        break
+                    except Exception as e:  # skipcq: PYL-W0703
+                        log.debug(e)
 
-            if not downloaded:
-                print(f"Failed to download {name}, make sure yt_dlp is up to date")
+                if not downloaded:
+                    print(f"Failed to download {name}, make sure yt_dlp is up to date")
 
-            if not kwargs["skip_mp3"]:
-                # If MP3 doesn't exist but WebM does, try manual conversion
-                if not path.exists(mp3file_path):
-                    if recover_orphan_webm(file_path):
+                if kwargs["skip_mp3"]:
+                    finished = [
+                        path.join(attempt_dir, found)
+                        for attempt_dir in attempt_dirs
+                        for found in sorted(os.listdir(attempt_dir))
+                        if found.endswith(INTERMEDIATE_SUFFIXES)
+                    ]
+                    if not finished:
+                        log.warning("Download may have failed for: %s", name)
+                        continue
+                    os.replace(
+                        finished[0],
+                        path.join(save_path, path.basename(finished[0])),
+                    )
+                    continue
+
+                fetched_mp3 = next(
+                    (
+                        candidate
+                        for candidate in (
+                            path.join(attempt_dir, f"{file_name}.mp3")
+                            for attempt_dir in attempt_dirs
+                        )
+                        if path.exists(candidate)
+                    ),
+                    None,
+                )
+                if fetched_mp3 is None:
+                    # yt-dlp fetched the audio but did not convert it
+                    fetched_mp3 = path.join(workdir, f"{file_name}.mp3")
+                    if convert_fetched_audio(attempt_dirs, fetched_mp3):
                         print(f"Recovered {file_name}.mp3 via manual conversion")
                     else:
                         log.warning("Download may have failed for: %s", name)
                         continue
 
-                # Clean up any leftover source files
-                cleanup_webm_after_download(file_path)
-                set_tags(temp, mp3file_path, kwargs)
+                problem = source_length_problem(
+                    fetched_mp3,
+                    decision,
+                    trimmed=bool(sponsorblock_postprocessor),
+                )
+                if problem:
+                    log.warning("Discarding the download of %s: %s", name, problem)
+                    continue
+                os.replace(fetched_mp3, mp3file_path)
+            finally:
+                shutil.rmtree(workdir, ignore_errors=True)
+
+            set_tags(temp, mp3file_path, kwargs)
         if kwargs["remove_trailing_tracks"] == "y":
             for save_path in files:
                 for f in os.listdir(save_path):
+                    if path.isdir(path.join(save_path, f)):
+                        continue
                     if f not in files[save_path]:
                         print(f"File {f} is not in the playlist anymore, we delete it")
                         os.remove(path.join(save_path, f))

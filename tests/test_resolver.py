@@ -1,5 +1,7 @@
 import json
 
+from pathlib import Path
+
 import pytest
 
 from spotify_dl import youtube
@@ -484,8 +486,9 @@ def test_downloader_consumes_exact_approved_video_id(monkeypatch, tmp_path):
     assert downloader_options[0]["fragment_retries"] == 10
     assert downloader_options[0]["extractor_retries"] == 5
     retry_sleep = downloader_options[0]["retry_sleep_functions"]
-    assert retry_sleep["http"](1) == 2
-    assert retry_sleep["http"](10) == 60
+    # yt-dlp calls these as f(n=retries_so_far).
+    assert retry_sleep["http"](n=0) == 2
+    assert retry_sleep["http"](n=9) == 60
     assert downloader_options[0]["sleep_interval_requests"] == 1
     assert downloader_options[0]["sleep_interval"] == 1
     assert downloader_options[0]["max_sleep_interval"] == 3
@@ -539,6 +542,11 @@ def test_quoted_title_round_trips_into_download_filename(monkeypatch, tmp_path):
         "set_tags",
         lambda temp, filename, kwargs: tagged_paths.append(filename),
     )
+    monkeypatch.setattr(
+        youtube,
+        "media_duration_seconds",
+        lambda filename: approved["source"]["duration_ms"] / 1000,
+    )
 
     youtube.find_and_download_songs(
         {
@@ -555,9 +563,12 @@ def test_quoted_title_round_trips_into_download_filename(monkeypatch, tmp_path):
     )
 
     expected_path = tmp_path / "Haddaway - What Is Love - 7# Mix.mp3"
-    assert output_paths == [str(expected_path)]
+    # Fetched under the same name in a directory of its own, then moved in.
+    assert [Path(output).name for output in output_paths] == [expected_path.name]
+    assert Path(output_paths[0]).parent.parent.parent == tmp_path
     assert tagged_paths == [str(expected_path)]
-    assert expected_path.exists()
+    assert expected_path.read_bytes() == b"audio"
+    assert [found.name for found in tmp_path.iterdir() if found.is_dir()] == []
 
 
 def test_browser_cookie_spec_keeps_browser_only_configuration_compatible():

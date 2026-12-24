@@ -68,9 +68,14 @@ The main feature of this fork. Keep local directories in sync with your Spotify 
 4. Copies verified songs to individual playlist folders
 5. Tracks source provenance and match scores for incremental syncs
 
-Only cache entries whose `match_status` is `verified` or `manual` are safe for
-downstream consumers. Missing, legacy, `ambiguous`, and `rejected` entries must
-be treated as unavailable. The full decision—including Spotify metadata,
+Only cache entries whose `match_status` is `verified` or `manual`, and whose
+`youtube_video_id` equals the approved source's video ID, are safe for
+downstream consumers: the status describes the decision, and
+`youtube_video_id` is the record that the file was downloaded from it.
+Missing, legacy, `stale`, `ambiguous`, and `rejected` entries must be treated
+as unavailable. Cache files are named from artist and title, so two different
+recordings of one title share a file, and only the one downloaded last is in
+it. The full decision—including Spotify metadata,
 selected YouTube video ID, normalized comparisons, scores, duration delta,
 runner-up margin, resolver version, and timestamp—is stored in
 `.spotify_dl_manifest.json`. Reusable decisions and manual overrides are stored

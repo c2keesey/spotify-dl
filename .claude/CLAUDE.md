@@ -77,7 +77,8 @@ Key flags: `-mc N` parallel download processes, `-w` no-overwrite, `-l` accepts 
 `-mc N` splits the song list statically across N `multiprocessing.Process` workers (capped at cores-1). Each worker writes a numbered temp reference file (`0.txt`, `1.txt`, …) in the CWD — leftover numbered .txt files in the repo root are debris from interrupted runs and safe to delete.
 
 ### Fork-Specific Behavior (not in upstream)
-- WebM orphan recovery: failed MP3 conversions are retried from leftover .webm files
+- Each track is fetched in its own empty `.fetch-*` directory inside the target folder, checked against the approved source's length, then moved into place. Audio already on disk is never reused: nothing records which video a leftover came from. If yt-dlp fetched the audio but did not convert it, the conversion is retried from that fetch's own files
+- `download_to_cache_batch` reports a filename only when the file at that name changed during the call; "the file exists" proves nothing
 - Postprocessor lists are `.copy()`ed per song (upstream has a shared-list mutation bug)
 - Search results without an artist are filtered out before Levenshtein matching
 
