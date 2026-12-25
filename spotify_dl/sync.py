@@ -2,6 +2,7 @@
 Playlist sync module for spotify-dl.
 Keeps local directories in sync with specified Spotify playlists.
 """
+import functools
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import spotipy
 from spotipy.oauth2 import SpotifyClientCredentials
 
 from spotify_dl.constants import MANIFEST_FILENAME, MATCHES_FILENAME
+from spotify_dl.manifest_lock import EXIT_TRY_LATER, ManifestBusy, manifest_lock
 from spotify_dl.resolver import MatchStore, TrackResolver, is_approved_decision
 from spotify_dl.scaffold import log, get_tokens
 from spotify_dl.spotify import fetch_tracks, parse_spotify_url, get_item_name
@@ -543,6 +545,48 @@ def download_to_cache_batch(tracks, cache_dir, config, multi_core=0):
     return results
 
 
+def _configured_output_dir(config_path):
+    """Return the output directory a config names, or None if it names none."""
+    try:
+        with open(os.path.expanduser(config_path), "r", encoding="utf-8") as f:
+            return Path(os.path.expanduser(json.load(f)["output_dir"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def one_writer(purpose, create_output_dir=False):
+    """Run a function of a config path only while it is the manifest's one writer.
+
+    The function loads the manifest, changes it and saves it, often over many
+    minutes. Anything else that saved it in between would be overwritten, and
+    spotify-macro's scheduled audio refresh writes it every morning. If the
+    lock is taken, nothing is read or changed and the process exits with
+    EX_TEMPFAIL.
+    """
+
+    def decorate(function):
+        @functools.wraps(function)
+        def locked(config_path, *args, **kwargs):
+            output_dir = _configured_output_dir(config_path)
+            if output_dir is not None and create_output_dir:
+                output_dir.mkdir(parents=True, exist_ok=True)
+            if output_dir is None or not output_dir.is_dir():
+                # Nothing to lock yet. The function reports a bad config or a
+                # missing directory in its own words.
+                return function(config_path, *args, **kwargs)
+            try:
+                with manifest_lock(output_dir, purpose=purpose):
+                    return function(config_path, *args, **kwargs)
+            except ManifestBusy as busy:
+                log.error("%s", busy)
+                sys.exit(EXIT_TRY_LATER)
+
+        return locked
+
+    return decorate
+
+
+@one_writer("spotify-dl sync", create_output_dir=True)
 def run_sync(
     config_path,
     dry_run=False,
@@ -888,6 +932,7 @@ def run_sync(
     log.info("Sync complete!")
 
 
+@one_writer("spotify-dl repair")
 def run_repair(config_path, dry_run=False):
     """
     Repair function: copy cached songs to playlists without downloading.

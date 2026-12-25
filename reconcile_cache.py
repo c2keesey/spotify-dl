@@ -18,6 +18,7 @@ from spotify_dl.scaffold import get_tokens
 from spotify_dl.sync import (
     load_config,
     load_manifest,
+    one_writer,
     save_manifest,
     fetch_user_playlists,
     find_playlist_by_name,
@@ -73,6 +74,7 @@ def build_track_lookup(sp, config, manifest):
     return lookup
 
 
+@one_writer("spotify-dl cache reconcile")
 def reconcile(config_path, dry_run=False):
     """Main reconciliation function."""
     config = load_config(config_path)
